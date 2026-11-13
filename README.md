@@ -89,6 +89,24 @@ The collector keeps a sample every 5 s for a week. The menu also opens the
 system monitor (Resources, GNOME System Monitor or Mission Center, whichever
 is installed). `pingtray system --metric memory` opens the window directly.
 
+## Memory alarm (Linux)
+
+A beep before memory runs out, through the normal audio output (pw-play,
+paplay or aplay). It watches available memory and free swap every 2 s: when
+swap runs out, systemd-oomd kills the whole desktop.
+
+| level    | default threshold                          | tone                      |
+|----------|--------------------------------------------|---------------------------|
+| low      | under 20 G available                       | two soft 660 Hz beeps     |
+| very low | under 10 G available or 3 G free swap      | three 880 Hz beeps        |
+| critical | under 1 G free swap or 4 G available       | rising pairs, every 30 s  |
+
+It beeps once each time the level gets worse, and critical repeats until
+memory recovers. Leaving a level takes 15 % above its threshold, so a value
+at the border does not nag. Thresholds in Settings → System
+(`[memory_alarm]` in the config); the memory icon's menu mutes it.
+`pingtray beep critical` plays a tone, `--save file.wav` writes it.
+
 ## Battery charging (Linux)
 
 Settings → Power. The battery icon's menu picks the mode:

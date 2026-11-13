@@ -375,6 +375,31 @@ impl SettingsApp {
         }
         ui.add_space(8.0);
         ui.weak("Left click on an icon opens its graphs over time; the menu also opens the system monitor. Graph length and icon size follow the Tray icon tab.");
+        ui.add_space(12.0);
+        let a = &mut self.cfg.memory_alarm;
+        ui.checkbox(&mut a.enabled, RichText::new("Beep when memory runs low").strong());
+        ui.weak(
+            "A tone per level, higher as it gets worse, once each time it gets worse; critical repeats until memory recovers. \
+             Free swap counts too: when it runs out, systemd-oomd kills the desktop. The memory icon's menu can mute it.",
+        );
+        ui.add_enabled_ui(a.enabled, |ui| {
+            let gib = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(v).range(0.0..=1024.0).speed(0.5).suffix(" G"));
+                    ui.label(label);
+                });
+            };
+            gib(ui, "low: less available memory than this", &mut a.warn_available_gib);
+            gib(ui, "very low: less available memory than this", &mut a.alert_available_gib);
+            gib(ui, "very low: or less free swap than this", &mut a.alert_swap_free_gib);
+            gib(ui, "critical: less free swap than this", &mut a.critical_swap_free_gib);
+            gib(ui, "critical: or less available memory than this", &mut a.critical_available_gib);
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut a.repeat_critical_secs).range(5..=600).suffix(" s"));
+                ui.label("between critical beeps");
+            });
+            ui.weak("0 turns a threshold off.");
+        });
     }
 
     fn power(&mut self, ui: &mut egui::Ui) {

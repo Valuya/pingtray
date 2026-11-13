@@ -17,6 +17,7 @@ mod settings;
 mod smoke;
 mod store;
 mod svg_icon;
+mod memalarm;
 mod system;
 mod system_view;
 mod transport;
@@ -73,6 +74,12 @@ enum Command {
         /// How far back, in hours.
         #[arg(long, default_value_t = 24.0)]
         hours: f64,
+    },
+    /// Play the memory alarm's tone for a level (low, very-low, critical), or save it as WAV.
+    Beep {
+        level: String,
+        #[arg(long)]
+        save: Option<PathBuf>,
     },
     /// Start pingtray with the desktop session (XDG autostart).
     Autostart {
@@ -193,6 +200,20 @@ fn main() -> Result<()> {
             viewer::run(cfg, config_path)
         }
         Command::Autostart { remove } => autostart(remove, &config_path),
+        Command::Beep { level, save } => {
+            use memalarm::Level;
+            let level = match level.as_str() {
+                "low" => Level::Warn,
+                "very-low" => Level::Alert,
+                "critical" => Level::Critical,
+                other => anyhow::bail!("unknown level {other}: low, very-low or critical"),
+            };
+            match save {
+                Some(path) => std::fs::write(path, memalarm::wav(level))?,
+                None => memalarm::play(level),
+            }
+            Ok(())
+        }
         Command::Note { text } => notes::run(&text),
         Command::System { metric } => {
             let lock = if std::env::var_os("PINGTRAY_SNAPSHOT").is_some() { Some(None) } else { take_over("system.lock")?.map(Some) };

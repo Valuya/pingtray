@@ -464,6 +464,18 @@ mod system_sni {
                 .iter()
                 .map(|line| StandardItem { label: line.replace('_', "__"), enabled: false, ..Default::default() }.into())
                 .collect();
+            if matches!(self.0.metric, crate::system::Metric::Memory | crate::system::Metric::Swap) && crate::memalarm::running() {
+                items.push(ksni::MenuItem::Separator);
+                items.push(
+                    ksni::menu::CheckmarkItem {
+                        label: "Beep when memory runs low".into(),
+                        checked: !crate::memalarm::muted(),
+                        activate: Box::new(|_: &mut Self| crate::memalarm::set_muted(!crate::memalarm::muted())),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             items.extend([
                 ksni::MenuItem::Separator,
                 StandardItem {

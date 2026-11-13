@@ -63,6 +63,7 @@ pub struct Config {
     pub power: crate::power::PowerConfig,
     /// This computer's load: one tray icon per metric.
     pub system: crate::system::SystemConfig,
+    pub memory_alarm: crate::memalarm::MemoryAlarmConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -94,6 +95,7 @@ impl Default for Config {
             location: LocationConfig::default(),
             power: crate::power::PowerConfig::default(),
             system: crate::system::SystemConfig::default(),
+            memory_alarm: crate::memalarm::MemoryAlarmConfig::default(),
         }
     }
 }
