@@ -180,6 +180,8 @@ impl SystemApp {
         let from = now - self.range_ms as f64 / 1000.0;
         let curves = self.curves();
         let buckets = bucketed(&self.samples, &curves, from, now);
+        // a sample every 5 s: a hole longer than a few points means pingtray was off
+        let gap_s = (3.0 * (now - from) / MAX_POINTS as f64).max(20.0);
         let unit = self.unit();
         let top = match unit {
             Unit::Percent if self.metric == Metric::Cpu => 100.0,
@@ -216,19 +218,24 @@ impl SystemApp {
                 pui.set_plot_bounds_x(from..=now);
                 pui.set_plot_bounds_y(0.0..=top);
                 for (k, c) in curves.iter().enumerate() {
-                    // the main curve's spread within each point, as smoke
-                    if k == 0 && !per_core && buckets.len() > 1 {
-                        let mut band: Vec<[f64; 2]> = buckets.iter().map(|b| [b.t, b.max[k]]).collect();
-                        band.extend(buckets.iter().rev().map(|b| [b.t, b.min[k]]));
-                        pui.polygon(
-                            Polygon::new("", PlotPoints::from(band))
-                                .fill_color(c.color.gamma_multiply(0.18))
-                                .stroke(egui::Stroke::NONE)
-                                .allow_hover(false),
-                        );
+                    for run in runs(&buckets, gap_s) {
+                        // the main curve's spread within each point, as smoke: one
+                        // quad per step, since egui_plot fills a polygon as a fan
+                        // from its first point and a long band is far from convex
+                        if k == 0 && !per_core {
+                            for w in run.windows(2) {
+                                let quad = vec![[w[0].t, w[0].max[k]], [w[1].t, w[1].max[k]], [w[1].t, w[1].min[k]], [w[0].t, w[0].min[k]]];
+                                pui.polygon(
+                                    Polygon::new("", PlotPoints::from(quad))
+                                        .fill_color(c.color.gamma_multiply(0.18))
+                                        .stroke(egui::Stroke::NONE)
+                                        .allow_hover(false),
+                                );
+                            }
+                        }
+                        let pts: Vec<[f64; 2]> = run.iter().map(|b| [b.t, b.mean[k]]).collect();
+                        pui.line(Line::new(c.name.clone(), PlotPoints::from(pts)).color(c.color).width(c.width));
                     }
-                    let pts: Vec<[f64; 2]> = buckets.iter().map(|b| [b.t, b.mean[k]]).collect();
-                    pui.line(Line::new(c.name.clone(), PlotPoints::from(pts)).color(c.color).width(c.width));
                 }
             });
     }
@@ -240,6 +247,19 @@ struct Bucket {
     mean: Vec<f64>,
     min: Vec<f64>,
     max: Vec<f64>,
+}
+
+/// Stretches without a hole: no line across the time pingtray was not running.
+fn runs(buckets: &[Bucket], gap_s: f64) -> Vec<&[Bucket]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..=buckets.len() {
+        if i == buckets.len() || buckets[i].t - buckets[i - 1].t > gap_s {
+            out.push(&buckets[start..i]);
+            start = i;
+        }
+    }
+    out
 }
 
 /// Samples merged so that a long range stays at MAX_POINTS per curve; a
@@ -345,7 +365,11 @@ pub fn run(metric: Option<&str>) -> anyhow::Result<()> {
         Ok(Box::new(SystemApp {
             store: Store::open(&crate::config::db_path()).ok(),
             metric,
-            range_ms: 3_600_000,
+            // PINGTRAY_SNAPSHOT_RANGE=7d (one of the range buttons): start there (snapshots)
+            range_ms: std::env::var("PINGTRAY_SNAPSHOT_RANGE")
+                .ok()
+                .and_then(|r| RANGES.iter().find(|(l, _)| l.replace(' ', "").starts_with(&r)).map(|(_, ms)| *ms))
+                .unwrap_or(3_600_000),
             // PINGTRAY_SNAPSHOT_CORES=1: start per core (snapshots)
             per_core: std::env::var_os("PINGTRAY_SNAPSHOT_CORES").is_some(),
             samples: Vec::new(),
