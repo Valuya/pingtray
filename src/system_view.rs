@@ -96,9 +96,9 @@ impl SystemApp {
                 curve("available (headroom)", [0x57, 0xe3, 0x89], 1.5, |d| d.mem_available),
                 curve("cache, given back on demand", [0x62, 0xa0, 0xea], 1.5, |d| d.mem_cache),
                 // "swap in use" alone overstates it: zram is compressed RAM
-                curve("swap in zram (compressed, in RAM)", [0xff, 0xa3, 0x48], 1.5, |d| d.swap_zram),
-                curve("RAM zram takes for it", [0xdc, 0x8a, 0xdd], 1.5, |d| d.zram_ram),
-                curve("swap on disk", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_disk),
+                curve("compressed RAM (zram): data held", [0xff, 0xa3, 0x48], 1.5, |d| d.swap_zram),
+                curve("compressed RAM: RAM it really takes", [0xdc, 0x8a, 0xdd], 1.5, |d| d.zram_ram),
+                curve("swap on disk (the real swap)", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_disk),
                 curve("installed", [0x9a, 0x99, 0x96], 1.0, |d| d.mem_total),
             ],
             Metric::Swap => vec![
@@ -158,7 +158,7 @@ impl SystemApp {
                 )
             }
             Metric::Memory => format!(
-                "{} available of {}, {} of it cache; {} really taken; memory pressure {:.1} %\nswap: {} in zram (taking {} of RAM), {} on disk; {}",
+                "{} available of {}, {} of it cache; {} really taken; memory pressure {:.1} %\ncompressed RAM (zram): {} of data in {} of RAM; swap on disk: {}; {}",
                 g(d.mem_available), g(d.mem_total), g(d.mem_cache), g(d.mem_used()), d.psi_mem,
                 g(d.swap_zram), g(d.zram_ram), g(d.swap_disk), swap_traffic(d)
             ),
