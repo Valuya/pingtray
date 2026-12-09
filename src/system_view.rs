@@ -95,7 +95,10 @@ impl SystemApp {
                 curve("really taken", hue, 2.5, Detail::mem_used),
                 curve("available (headroom)", [0x57, 0xe3, 0x89], 1.5, |d| d.mem_available),
                 curve("cache, given back on demand", [0x62, 0xa0, 0xea], 1.5, |d| d.mem_cache),
-                curve("swap in use", [0xa5, 0x7c, 0x5a], 1.5, |d| d.swap_zram + d.swap_disk),
+                // "swap in use" alone overstates it: zram is compressed RAM
+                curve("swap in zram (compressed, in RAM)", [0xff, 0xa3, 0x48], 1.5, |d| d.swap_zram),
+                curve("RAM zram takes for it", [0xdc, 0x8a, 0xdd], 1.5, |d| d.zram_ram),
+                curve("swap on disk", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_disk),
                 curve("installed", [0x9a, 0x99, 0x96], 1.0, |d| d.mem_total),
             ],
             Metric::Swap => vec![
@@ -155,12 +158,13 @@ impl SystemApp {
                 )
             }
             Metric::Memory => format!(
-                "{} available of {}, {} of it cache; {} really taken; memory pressure {:.1} %",
-                g(d.mem_available), g(d.mem_total), g(d.mem_cache), g(d.mem_used()), d.psi_mem
+                "{} available of {}, {} of it cache; {} really taken; memory pressure {:.1} %\nswap: {} in zram (taking {} of RAM), {} on disk; {}",
+                g(d.mem_available), g(d.mem_total), g(d.mem_cache), g(d.mem_used()), d.psi_mem,
+                g(d.swap_zram), g(d.zram_ram), g(d.swap_disk), swap_traffic(d)
             ),
             Metric::Swap => format!(
-                "{} used of {}: zram {} (in {} of RAM), disk {}",
-                g(d.swap_zram + d.swap_disk), g(d.swap_total), g(d.swap_zram), g(d.zram_ram), g(d.swap_disk)
+                "{} used of {}: zram {} (in {} of RAM), disk {}; {}",
+                g(d.swap_zram + d.swap_disk), g(d.swap_total), g(d.swap_zram), g(d.zram_ram), g(d.swap_disk), swap_traffic(d)
             ),
             Metric::Network => format!("in {}/s, out {}/s", bytes_short(d.net_in), bytes_short(d.net_out)),
             Metric::Disk => format!(
@@ -176,13 +180,27 @@ impl SystemApp {
     }
 
     fn plot(&self, ui: &mut egui::Ui) {
+        let per_core = self.metric == Metric::Cpu && self.per_core;
+        if !matches!(self.metric, Metric::Memory | Metric::Swap) {
+            return self.chart(ui, "main", self.curves(), self.unit(), !per_core, ui.available_height());
+        }
+        // what sits in swap says little; what moves through it is the real use
+        let traffic = vec![
+            curve("swapped in (read back)", [0x62, 0xa0, 0xea], 1.5, |d| d.swap_in),
+            curve("swapped out (written)", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_out),
+        ];
+        let small = 150.0;
+        self.chart(ui, "main", self.curves(), self.unit(), true, (ui.available_height() - small - 8.0).max(150.0));
+        ui.add_space(8.0);
+        self.chart(ui, "swap traffic", traffic, Unit::BytesPerSec, false, small);
+    }
+
+    fn chart(&self, ui: &mut egui::Ui, id: &str, curves: Vec<Curve>, unit: Unit, band: bool, height: f32) {
         let now = crate::pinger::now_ms() as f64 / 1000.0;
         let from = now - self.range_ms as f64 / 1000.0;
-        let curves = self.curves();
         let buckets = bucketed(&self.samples, &curves, from, now);
         // a sample every 5 s: a hole longer than a few points means pingtray was off
         let gap_s = (3.0 * (now - from) / MAX_POINTS as f64).max(20.0);
-        let unit = self.unit();
         let top = match unit {
             Unit::Percent if self.metric == Metric::Cpu => 100.0,
             _ => buckets.iter().flat_map(|b| b.max.iter().copied()).fold(0.0, f64::max).max(match unit {
@@ -191,8 +209,10 @@ impl SystemApp {
                 Unit::BytesPerSec => 100e3,
             }) * 1.05,
         };
-        let per_core = self.metric == Metric::Cpu && self.per_core;
-        Plot::new(("system", self.metric.key(), per_core))
+        Plot::new(("system", self.metric.key(), self.per_core, id.to_string()))
+            .height(height)
+            .link_axis("time", [true, false])
+            .link_cursor("time", [true, false])
             .legend(Legend::default().position(egui_plot::Corner::LeftTop).follow_insertion_order(true))
             .allow_zoom(false)
             .allow_scroll(false)
@@ -222,7 +242,7 @@ impl SystemApp {
                         // the main curve's spread within each point, as smoke: one
                         // quad per step, since egui_plot fills a polygon as a fan
                         // from its first point and a long band is far from convex
-                        if k == 0 && !per_core {
+                        if k == 0 && band {
                             for w in run.windows(2) {
                                 let quad = vec![[w[0].t, w[0].max[k]], [w[1].t, w[1].max[k]], [w[1].t, w[1].min[k]], [w[0].t, w[0].min[k]]];
                                 pui.polygon(
@@ -238,6 +258,15 @@ impl SystemApp {
                     }
                 }
             });
+    }
+}
+
+/// Whether swap is in use now, not just occupied.
+fn swap_traffic(d: &Detail) -> String {
+    if d.swap_in + d.swap_out < 4096.0 {
+        "nothing moving to or from swap".into()
+    } else {
+        format!("moving: {}/s in, {}/s out", bytes_short(d.swap_in), bytes_short(d.swap_out))
     }
 }
 

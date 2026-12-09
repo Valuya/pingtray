@@ -217,6 +217,14 @@ fn disk_bytes(stats: &str, is_disk: impl Fn(&str) -> bool) -> (u64, u64) {
     out
 }
 
+/// Pages swapped (in, out) since boot, from /proc/vmstat.
+fn swap_pages(vmstat: &str) -> (u64, u64) {
+    let field = |name: &str| {
+        vmstat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse::<u64>().ok()).unwrap_or(0)
+    };
+    (field("pswpin"), field("pswpout"))
+}
+
 fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
@@ -229,6 +237,8 @@ struct Raw {
     swap: (u64, u64),
     net: (u64, u64),
     disk: (u64, u64),
+    /// Pages swapped (in, out) so far.
+    swap_io: (u64, u64),
     psi_cpu: f64,
     psi_mem: f64,
     psi_io: f64,
@@ -241,6 +251,7 @@ fn read_all() -> Raw {
         swap: swap_split(&read("/proc/swaps")),
         net: net_bytes(&read("/proc/net/dev")),
         disk: disk_bytes(&read("/proc/diskstats"), whole_disk),
+        swap_io: swap_pages(&read("/proc/vmstat")),
         psi_cpu: psi("cpu"),
         psi_mem: psi("memory"),
         psi_io: psi("io"),
@@ -458,6 +469,9 @@ pub struct Detail {
     pub psi_cpu: f64,
     pub psi_mem: f64,
     pub psi_io: f64,
+    /// Swap traffic: what actually moves, unlike what merely sits in swap.
+    pub swap_in: f64,
+    pub swap_out: f64,
 }
 
 impl Detail {
@@ -478,6 +492,9 @@ impl Detail {
         blob.iter().map(|&b| b as f64 / 2.0).collect()
     }
 }
+
+/// Swap counts in pages: 4 KiB on x86 and on most ARM kernels.
+const PAGE: f64 = 4096.0;
 
 /// How long the system window can look back.
 pub const KEEP_MS: i64 = 7 * 86_400_000;
@@ -532,6 +549,8 @@ impl Recorder {
             psi_cpu: raw.psi_cpu,
             psi_mem: raw.psi_mem,
             psi_io: raw.psi_io,
+            swap_in: rate(raw.swap_io.0, prev.swap_io.0, secs) * PAGE,
+            swap_out: rate(raw.swap_io.1, prev.swap_io.1, secs) * PAGE,
         })
     }
 }
@@ -634,6 +653,7 @@ mod tests {
 
     #[test]
     fn psi_and_interfaces() {
+        assert_eq!(swap_pages("pgpgout 9\npswpin 899763\npswpout 8354830\n"), (899763, 8354830));
         assert_eq!(psi_some("some avg10=1.25 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.50"), Some(1.25));
         let dev = "h1\nh2\n    lo: 9 0 0 0 0 0 0 0 9 0\n  wlp0: 100 1 0 0 0 0 0 0 40 1\nveth1: 7 0 0 0 0 0 0 0 7 0\n";
         assert_eq!(net_bytes(dev), (100, 40));
