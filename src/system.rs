@@ -17,6 +17,8 @@ use crate::icon::Column;
 pub enum Metric {
     Cpu,
     Memory,
+    /// zram: compressed RAM, used by the kernel as a swap device.
+    Zram,
     Swap,
     Network,
     Disk,
@@ -24,12 +26,13 @@ pub enum Metric {
 }
 
 impl Metric {
-    pub const ALL: [Metric; 6] = [Metric::Cpu, Metric::Memory, Metric::Swap, Metric::Network, Metric::Disk, Metric::Pressure];
+    pub const ALL: [Metric; 7] = [Metric::Cpu, Metric::Memory, Metric::Zram, Metric::Swap, Metric::Network, Metric::Disk, Metric::Pressure];
 
     pub fn key(self) -> &'static str {
         match self {
             Metric::Cpu => "cpu",
             Metric::Memory => "memory",
+            Metric::Zram => "zram",
             Metric::Swap => "swap",
             Metric::Network => "network",
             Metric::Disk => "disk",
@@ -41,6 +44,7 @@ impl Metric {
         match self {
             Metric::Cpu => "CPU",
             Metric::Memory => "Memory",
+            Metric::Zram => "Compressed RAM",
             Metric::Swap => "Swap",
             Metric::Network => "Network",
             Metric::Disk => "Disk",
@@ -52,10 +56,14 @@ impl Metric {
         match self {
             Metric::Cpu => "Busy share of all cores. A mark on top: tasks waited for a CPU (pressure).",
             Metric::Memory => {
-                "The number is the headroom (available memory, page cache counted as free); \
-                 the graph is what is really taken. A mark on top: something waited for memory."
+                "The number is what is really available: free RAM (page cache counted as free) plus the room \
+                 left in compressed RAM and swap. The graph is what is really taken. A mark on top: something waited for memory."
             }
-            Metric::Swap => "Swap in use (the graph as a share of all swap); zram, compressed in RAM, and disk swap apart in the menu.",
+            Metric::Zram => {
+                "zram: memory the kernel compresses instead of swapping it out. The number is what it holds, \
+                 the graph a share of its size; the menu gives the RAM it really takes."
+            }
+            Metric::Swap => "Swap on disk only (zram has its own icon): the number is what sits there, the graph a share of it.",
             Metric::Network => "Bytes in and out per second, all real interfaces (no loopback, Docker or bridges).",
             Metric::Disk => "Bytes read and written per second, all disks.",
             Metric::Pressure => "Worst of CPU, memory and I/O pressure: the share of time some task had to wait.",
@@ -68,6 +76,7 @@ impl Metric {
         match self {
             Metric::Cpu => [0xc0, 0x61, 0xcb],      // purple
             Metric::Memory => [0xcd, 0xab, 0x8f],   // sand
+            Metric::Zram => [0xff, 0xa3, 0x48],     // orange
             Metric::Swap => [0xa5, 0x7c, 0x5a],     // brown
             Metric::Network => [0x99, 0xc1, 0xf1],  // light blue
             Metric::Disk => [0x9a, 0x99, 0x96],     // grey
@@ -78,7 +87,7 @@ impl Metric {
     /// Graph top: shares have a fixed scale, rates follow the data.
     fn fixed_ceiling(self) -> Option<f64> {
         match self {
-            Metric::Cpu | Metric::Memory | Metric::Swap => Some(100.0),
+            Metric::Cpu | Metric::Memory | Metric::Zram | Metric::Swap => Some(100.0),
             _ => None,
         }
     }
@@ -152,6 +161,36 @@ fn swap_split(swaps: &str) -> (u64, u64) {
         if f[0].contains("zram") { out.0 += used } else { out.1 += used }
     }
     out
+}
+
+/// Size of the zram swap devices, bytes (they rarely change: read live).
+pub fn zram_size() -> f64 {
+    read("/proc/swaps")
+        .lines()
+        .skip(1)
+        .filter(|l| l.starts_with("/dev/zram"))
+        .filter_map(|l| l.split_whitespace().nth(2)?.parse::<f64>().ok())
+        .sum::<f64>()
+        * 1024.0
+}
+
+impl Detail {
+    /// What can still be used before RAM and swap are both full (when
+    /// systemd-oomd kills): available RAM, free disk swap, and the room left
+    /// in zram, minus the RAM that room would take at the current
+    /// compression ratio.
+    pub fn really_available(&self, zram_size: f64) -> f64 {
+        really_available(self.mem_available, self.swap_total, self.swap_zram, self.swap_disk, self.zram_ram, zram_size)
+    }
+}
+
+/// See [`Detail::really_available`]; all in bytes.
+fn really_available(available: f64, swap_total: f64, zram: f64, disk: f64, zram_ram: f64, zram_size: f64) -> f64 {
+    let zram_free = (zram_size - zram).max(0.0);
+    let disk_free = (swap_total - zram_size - disk).max(0.0);
+    // at 3.5:1, 1 G pushed into zram frees 1 G and costs 0.29 G
+    let ratio = if zram_ram > 0.0 { (zram / zram_ram).max(1.0) } else { 3.0 };
+    available + disk_free + zram_free * (1.0 - 1.0 / ratio)
 }
 
 /// RAM zram really uses for what it holds (compressed), in bytes.
@@ -266,6 +305,8 @@ pub struct Reading {
     pub swap_zram_kb: u64,
     pub swap_disk_kb: u64,
     pub zram_ram_bytes: u64,
+    /// Size of the zram devices, bytes.
+    pub zram_size: f64,
     pub net_in: f64,
     pub net_out: f64,
     pub disk_read: f64,
@@ -288,6 +329,7 @@ fn reading(now: &Raw, before: &Raw, secs: f64) -> Reading {
         swap_zram_kb: now.swap.0,
         swap_disk_kb: now.swap.1,
         zram_ram_bytes: 0,
+        zram_size: 0.0,
         net_in: rate(now.net.0, before.net.0, secs),
         net_out: rate(now.net.1, before.net.1, secs),
         disk_read: rate(now.disk.0, before.disk.0, secs),
@@ -299,6 +341,19 @@ fn reading(now: &Raw, before: &Raw, secs: f64) -> Reading {
 }
 
 impl Reading {
+    /// See [`Detail::really_available`]; bytes.
+    pub fn really_available(&self) -> f64 {
+        let kb = |k: u64| k as f64 * 1024.0;
+        really_available(
+            kb(self.mem.available_kb),
+            kb(self.mem.swap_total_kb),
+            kb(self.swap_zram_kb),
+            kb(self.swap_disk_kb),
+            self.zram_ram_bytes as f64,
+            self.zram_size,
+        )
+    }
+
     /// The graphed value.
     pub fn value(&self, m: Metric) -> f64 {
         match m {
@@ -307,7 +362,11 @@ impl Reading {
                 let t = self.mem.total_kb.max(1) as f64;
                 (t - self.mem.available_kb as f64) * 100.0 / t
             }
-            Metric::Swap => (self.swap_zram_kb + self.swap_disk_kb) as f64 * 100.0 / self.mem.swap_total_kb.max(1) as f64,
+            Metric::Zram => self.swap_zram_kb as f64 * 1024.0 * 100.0 / self.zram_size.max(1.0),
+            Metric::Swap => {
+                let disk_total = self.mem.swap_total_kb as f64 * 1024.0 - self.zram_size;
+                self.swap_disk_kb as f64 * 1024.0 * 100.0 / disk_total.max(1.0)
+            }
             Metric::Network => self.net_in + self.net_out,
             Metric::Disk => self.disk_read + self.disk_write,
             Metric::Pressure => self.psi_cpu.max(self.psi_mem).max(self.psi_io),
@@ -320,7 +379,7 @@ impl Reading {
         const STALL_PCT: f64 = 1.0;
         match m {
             Metric::Cpu => self.psi_cpu >= STALL_PCT,
-            Metric::Memory | Metric::Swap => self.psi_mem >= STALL_PCT,
+            Metric::Memory | Metric::Zram | Metric::Swap => self.psi_mem >= STALL_PCT,
             Metric::Disk => self.psi_io >= STALL_PCT,
             Metric::Network | Metric::Pressure => false,
         }
@@ -330,8 +389,9 @@ impl Reading {
     pub fn label(&self, m: Metric) -> String {
         match m {
             Metric::Cpu => format!("{:.0}%", self.cpu_pct),
-            Metric::Memory => gib_short(self.mem.available_kb as f64 * 1024.0),
-            Metric::Swap => gib_short((self.swap_zram_kb + self.swap_disk_kb) as f64 * 1024.0),
+            Metric::Memory => gib_short(self.really_available()),
+            Metric::Zram => gib_short(self.swap_zram_kb as f64 * 1024.0),
+            Metric::Swap => gib_short(self.swap_disk_kb as f64 * 1024.0),
             Metric::Network | Metric::Disk => bytes_short(self.value(m)),
             Metric::Pressure => format!("{:.0}%", self.value(m)),
         }
@@ -346,28 +406,23 @@ impl Reading {
         match m {
             Metric::Cpu => vec![format!("CPU {:.0} % busy", self.cpu_pct), pressure("CPU", self.psi_cpu)],
             Metric::Memory => vec![
+                format!("{:.1} G really available (RAM, plus room left in compressed RAM and swap)", self.really_available() / 1024f64.powi(3)),
                 format!("{:.1} G available of {:.1} G", g(self.mem.available_kb), g(self.mem.total_kb)),
                 format!("{:.1} G of it is cache, given back on demand", g(self.mem.cache_kb)),
                 pressure("Memory", self.psi_mem),
             ],
+            Metric::Zram => vec![
+                format!(
+                    "Compressed RAM holds {:.1} G of {:.1} G, in {:.1} G of RAM",
+                    g(self.swap_zram_kb),
+                    self.zram_size / 1024f64.powi(3),
+                    self.zram_ram_bytes as f64 / 1024f64.powi(3)
+                ),
+                pressure("Memory", self.psi_mem),
+            ],
             Metric::Swap => {
-                let mut v = vec![format!(
-                    "Swap {:.1} G used of {:.1} G",
-                    g(self.swap_zram_kb + self.swap_disk_kb),
-                    g(self.mem.swap_total_kb)
-                )];
-                if self.swap_zram_kb > 0 {
-                    v.push(format!(
-                        "zram {:.1} G, compressed in RAM to {:.1} G",
-                        g(self.swap_zram_kb),
-                        self.zram_ram_bytes as f64 / 1024f64.powi(3)
-                    ));
-                }
-                if self.swap_disk_kb > 0 {
-                    v.push(format!("on disk {:.1} G", g(self.swap_disk_kb)));
-                }
-                v.push(pressure("Memory", self.psi_mem));
-                v
+                let disk_total = self.mem.swap_total_kb as f64 / 1024.0 / 1024.0 - self.zram_size / 1024f64.powi(3);
+                vec![format!("Swap on disk {:.1} G used of {:.1} G", g(self.swap_disk_kb), disk_total.max(0.0)), pressure("Memory", self.psi_mem)]
             }
             Metric::Network => vec![format!("In {}/s, out {}/s", bytes_short(self.net_in), bytes_short(self.net_out))],
             Metric::Disk => {
@@ -577,6 +632,7 @@ impl History {
         let (t0, prev) = before?;
         let mut r = reading(&raw, &prev, at.duration_since(t0).as_secs_f64());
         r.zram_ram_bytes = if raw.swap.0 > 0 { zram_ram_bytes() } else { 0 };
+        r.zram_size = zram_size();
         self.push(now_ms, r);
         Some(r)
     }

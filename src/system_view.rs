@@ -64,7 +64,7 @@ impl SystemApp {
     fn unit(&self) -> Unit {
         match self.metric {
             Metric::Cpu | Metric::Pressure => Unit::Percent,
-            Metric::Memory | Metric::Swap => Unit::Bytes,
+            Metric::Memory | Metric::Zram | Metric::Swap => Unit::Bytes,
             Metric::Network | Metric::Disk => Unit::BytesPerSec,
         }
     }
@@ -94,20 +94,32 @@ impl SystemApp {
             Metric::Memory => vec![
                 curve("really taken", hue, 2.5, Detail::mem_used),
                 curve("available (headroom)", [0x57, 0xe3, 0x89], 1.5, |d| d.mem_available),
+                curve("really available (+ room left in zram and disk swap)", [0xf6, 0xf5, 0xf4], 2.0, {
+                    let zram = crate::system::zram_size();
+                    move |d: &Detail| d.really_available(zram)
+                }),
                 curve("cache, given back on demand", [0x62, 0xa0, 0xea], 1.5, |d| d.mem_cache),
-                // "swap in use" alone overstates it: zram is compressed RAM
-                curve("compressed RAM (zram): data held", [0xff, 0xa3, 0x48], 1.5, |d| d.swap_zram),
+                // zram is compressed RAM, not swap: what it holds and what it costs
+                curve("compressed RAM (zram): data held", Metric::Zram.rgb(), 1.5, |d| d.swap_zram),
                 curve("compressed RAM: RAM it really takes", [0xdc, 0x8a, 0xdd], 1.5, |d| d.zram_ram),
-                curve("swap on disk (the real swap)", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_disk),
+                curve("swap on disk", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_disk),
                 curve("installed", [0x9a, 0x99, 0x96], 1.0, |d| d.mem_total),
             ],
-            Metric::Swap => vec![
-                curve("in use", hue, 2.5, |d| d.swap_zram + d.swap_disk),
-                curve("zram (compressed in RAM)", [0x62, 0xa0, 0xea], 1.5, |d| d.swap_zram),
-                curve("RAM zram really takes", [0x57, 0xe3, 0x89], 1.5, |d| d.zram_ram),
-                curve("on disk", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_disk),
-                curve("all swap", [0x9a, 0x99, 0x96], 1.0, |d| d.swap_total),
-            ],
+            Metric::Zram => {
+                let size = crate::system::zram_size();
+                vec![
+                    curve("data held", hue, 2.5, |d| d.swap_zram),
+                    curve("RAM it really takes", [0xdc, 0x8a, 0xdd], 1.5, |d| d.zram_ram),
+                    curve("size", [0x9a, 0x99, 0x96], 1.0, move |_| size),
+                ]
+            }
+            Metric::Swap => {
+                let disk_size = (self.samples.last().map_or(0.0, |d| d.swap_total) - crate::system::zram_size()).max(0.0);
+                vec![
+                    curve("on disk", hue, 2.5, |d| d.swap_disk),
+                    curve("size", [0x9a, 0x99, 0x96], 1.0, move |_| disk_size),
+                ]
+            }
             Metric::Network => vec![
                 curve("in", hue, 2.0, |d| d.net_in),
                 curve("out", [0xff, 0xa3, 0x48], 2.0, |d| d.net_out),
@@ -158,13 +170,20 @@ impl SystemApp {
                 )
             }
             Metric::Memory => format!(
-                "{} available of {}, {} of it cache; {} really taken; memory pressure {:.1} %\ncompressed RAM (zram): {} of data in {} of RAM; swap on disk: {}; {}",
-                g(d.mem_available), g(d.mem_total), g(d.mem_cache), g(d.mem_used()), d.psi_mem,
+                "{} really available, {} available of {}, {} of it cache; {} really taken; memory pressure {:.1} %\ncompressed RAM (zram): {} of data in {} of RAM; swap on disk: {}; {}",
+                g(d.really_available(crate::system::zram_size())), g(d.mem_available), g(d.mem_total), g(d.mem_cache), g(d.mem_used()), d.psi_mem,
                 g(d.swap_zram), g(d.zram_ram), g(d.swap_disk), swap_traffic(d)
             ),
+            Metric::Zram => {
+                let ratio = if d.zram_ram > 0.0 { d.swap_zram / d.zram_ram } else { 0.0 };
+                format!(
+                    "{} of data in {} of RAM ({ratio:.1}:1), {} of room; {}",
+                    g(d.swap_zram), g(d.zram_ram), g((crate::system::zram_size() - d.swap_zram).max(0.0)), swap_traffic(d)
+                )
+            }
             Metric::Swap => format!(
-                "{} used of {}: zram {} (in {} of RAM), disk {}; {}",
-                g(d.swap_zram + d.swap_disk), g(d.swap_total), g(d.swap_zram), g(d.zram_ram), g(d.swap_disk), swap_traffic(d)
+                "{} on disk of {}; {}",
+                g(d.swap_disk), g((d.swap_total - crate::system::zram_size()).max(0.0)), swap_traffic(d)
             ),
             Metric::Network => format!("in {}/s, out {}/s", bytes_short(d.net_in), bytes_short(d.net_out)),
             Metric::Disk => format!(
@@ -181,13 +200,13 @@ impl SystemApp {
 
     fn plot(&self, ui: &mut egui::Ui) {
         let per_core = self.metric == Metric::Cpu && self.per_core;
-        if !matches!(self.metric, Metric::Memory | Metric::Swap) {
+        if !matches!(self.metric, Metric::Memory | Metric::Zram | Metric::Swap) {
             return self.chart(ui, "main", self.curves(), self.unit(), !per_core, ui.available_height());
         }
         // what sits in swap says little; what moves through it is the real use
         let traffic = vec![
-            curve("swapped in (read back)", [0x62, 0xa0, 0xea], 1.5, |d| d.swap_in),
-            curve("swapped out (written)", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_out),
+            curve("read back from compressed RAM or swap", [0x62, 0xa0, 0xea], 1.5, |d| d.swap_in),
+            curve("pushed out to compressed RAM or swap", [0xe0, 0x1b, 0x24], 1.5, |d| d.swap_out),
         ];
         let small = 150.0;
         self.chart(ui, "main", self.curves(), self.unit(), true, (ui.available_height() - small - 8.0).max(150.0));
@@ -264,7 +283,7 @@ impl SystemApp {
 /// Whether swap is in use now, not just occupied.
 fn swap_traffic(d: &Detail) -> String {
     if d.swap_in + d.swap_out < 4096.0 {
-        "nothing moving to or from swap".into()
+        "nothing moving in or out of compressed RAM or swap".into()
     } else {
         format!("moving: {}/s in, {}/s out", bytes_short(d.swap_in), bytes_short(d.swap_out))
     }
