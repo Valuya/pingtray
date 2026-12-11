@@ -22,11 +22,13 @@ pub enum Metric {
     Swap,
     Network,
     Disk,
+    /// Room left on the root file system (a pie, not a graph).
+    Space,
     Pressure,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 7] = [Metric::Cpu, Metric::Memory, Metric::Zram, Metric::Swap, Metric::Network, Metric::Disk, Metric::Pressure];
+    pub const ALL: [Metric; 8] = [Metric::Cpu, Metric::Memory, Metric::Zram, Metric::Swap, Metric::Network, Metric::Disk, Metric::Space, Metric::Pressure];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl Metric {
             Metric::Swap => "swap",
             Metric::Network => "network",
             Metric::Disk => "disk",
+            Metric::Space => "space",
             Metric::Pressure => "pressure",
         }
     }
@@ -48,6 +51,7 @@ impl Metric {
             Metric::Swap => "Swap",
             Metric::Network => "Network",
             Metric::Disk => "Disk",
+            Metric::Space => "Disk space",
             Metric::Pressure => "Pressure",
         }
     }
@@ -66,6 +70,7 @@ impl Metric {
             Metric::Swap => "Swap on disk only (zram has its own icon): the number is what sits there, the graph a share of it.",
             Metric::Network => "Bytes in and out per second, all real interfaces (no loopback, Docker or bridges).",
             Metric::Disk => "Bytes read and written per second, all disks.",
+            Metric::Space => "Room on the system disk (/): the number is what is left, the pie what is used.",
             Metric::Pressure => "Worst of CPU, memory and I/O pressure: the share of time some task had to wait.",
         }
     }
@@ -80,6 +85,7 @@ impl Metric {
             Metric::Swap => [0xa5, 0x7c, 0x5a],     // brown
             Metric::Network => [0x99, 0xc1, 0xf1],  // light blue
             Metric::Disk => [0x9a, 0x99, 0x96],     // grey
+            Metric::Space => [0xf6, 0xd3, 0x2d],    // yellow
             Metric::Pressure => [0xf6, 0xf5, 0xf4], // white
         }
     }
@@ -87,7 +93,7 @@ impl Metric {
     /// Graph top: shares have a fixed scale, rates follow the data.
     fn fixed_ceiling(self) -> Option<f64> {
         match self {
-            Metric::Cpu | Metric::Memory | Metric::Zram | Metric::Swap => Some(100.0),
+            Metric::Cpu | Metric::Memory | Metric::Zram | Metric::Swap | Metric::Space => Some(100.0),
             _ => None,
         }
     }
@@ -281,6 +287,20 @@ struct Raw {
     psi_cpu: f64,
     psi_mem: f64,
     psi_io: f64,
+    /// Root file system (used, available), bytes.
+    fs: (f64, f64),
+}
+
+/// (used, available to ordinary users) on the file system holding `path`,
+/// bytes, as df shows them: used + available leaves out the root reserve.
+fn fs_space(path: &str) -> (f64, f64) {
+    let Ok(c) = std::ffi::CString::new(path) else { return (0.0, 0.0) };
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return (0.0, 0.0);
+    }
+    let unit = s.f_frsize as f64;
+    ((s.f_blocks - s.f_bfree) as f64 * unit, s.f_bavail as f64 * unit)
 }
 
 fn read_all() -> Raw {
@@ -288,6 +308,7 @@ fn read_all() -> Raw {
         cpu: cpu_times(&read("/proc/stat")).unwrap_or_default(),
         mem: memory(&read("/proc/meminfo")),
         swap: swap_split(&read("/proc/swaps")),
+        fs: fs_space("/"),
         net: net_bytes(&read("/proc/net/dev")),
         disk: disk_bytes(&read("/proc/diskstats"), whole_disk),
         swap_io: swap_pages(&read("/proc/vmstat")),
@@ -313,6 +334,9 @@ pub struct Reading {
     pub disk_write: f64,
     pub psi_cpu: f64,
     pub psi_mem: f64,
+    /// Root file system, bytes: used, and left for ordinary users.
+    pub fs_used: f64,
+    pub fs_avail: f64,
     pub psi_io: f64,
 }
 
@@ -337,6 +361,8 @@ fn reading(now: &Raw, before: &Raw, secs: f64) -> Reading {
         psi_cpu: now.psi_cpu,
         psi_mem: now.psi_mem,
         psi_io: now.psi_io,
+        fs_used: now.fs.0,
+        fs_avail: now.fs.1,
     }
 }
 
@@ -369,6 +395,7 @@ impl Reading {
             }
             Metric::Network => self.net_in + self.net_out,
             Metric::Disk => self.disk_read + self.disk_write,
+            Metric::Space => self.fs_used * 100.0 / (self.fs_used + self.fs_avail).max(1.0),
             Metric::Pressure => self.psi_cpu.max(self.psi_mem).max(self.psi_io),
         }
     }
@@ -381,7 +408,7 @@ impl Reading {
             Metric::Cpu => self.psi_cpu >= STALL_PCT,
             Metric::Memory | Metric::Zram | Metric::Swap => self.psi_mem >= STALL_PCT,
             Metric::Disk => self.psi_io >= STALL_PCT,
-            Metric::Network | Metric::Pressure => false,
+            Metric::Network | Metric::Space | Metric::Pressure => false,
         }
     }
 
@@ -393,6 +420,7 @@ impl Reading {
             Metric::Zram => gib_short(self.swap_zram_kb as f64 * 1024.0),
             Metric::Swap => gib_short(self.swap_disk_kb as f64 * 1024.0),
             Metric::Network | Metric::Disk => bytes_short(self.value(m)),
+            Metric::Space => gib_short(self.fs_avail),
             Metric::Pressure => format!("{:.0}%", self.value(m)),
         }
     }
@@ -428,6 +456,12 @@ impl Reading {
             Metric::Disk => {
                 vec![format!("Read {}/s, write {}/s", bytes_short(self.disk_read), bytes_short(self.disk_write)), pressure("I/O", self.psi_io)]
             }
+            Metric::Space => vec![format!(
+                "Disk: {:.0} G left of {:.0} G ({:.0} % used)",
+                self.fs_avail / 1024f64.powi(3),
+                (self.fs_used + self.fs_avail) / 1024f64.powi(3),
+                self.value(m)
+            )],
             Metric::Pressure => vec![pressure("CPU", self.psi_cpu), pressure("Memory", self.psi_mem), pressure("I/O", self.psi_io)],
         }
     }
@@ -527,6 +561,9 @@ pub struct Detail {
     /// Swap traffic: what actually moves, unlike what merely sits in swap.
     pub swap_in: f64,
     pub swap_out: f64,
+    /// Root file system, bytes.
+    pub fs_used: f64,
+    pub fs_avail: f64,
 }
 
 impl Detail {
@@ -606,6 +643,8 @@ impl Recorder {
             psi_io: raw.psi_io,
             swap_in: rate(raw.swap_io.0, prev.swap_io.0, secs) * PAGE,
             swap_out: rate(raw.swap_io.1, prev.swap_io.1, secs) * PAGE,
+            fs_used: raw.fs.0,
+            fs_avail: raw.fs.1,
         })
     }
 }
@@ -709,6 +748,8 @@ mod tests {
 
     #[test]
     fn psi_and_interfaces() {
+        let (used, avail) = fs_space("/");
+        assert!(used > 0.0 && avail > 0.0);
         assert_eq!(swap_pages("pgpgout 9\npswpin 899763\npswpout 8354830\n"), (899763, 8354830));
         assert_eq!(psi_some("some avg10=1.25 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.50"), Some(1.25));
         let dev = "h1\nh2\n    lo: 9 0 0 0 0 0 0 0 9 0\n  wlp0: 100 1 0 0 0 0 0 0 40 1\nveth1: 7 0 0 0 0 0 0 0 7 0\n";

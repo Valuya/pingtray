@@ -3309,6 +3309,7 @@ dependencies = [
  "eframe",
  "egui_plot",
  "ksni",
+ "libc",
  "png 0.18.1",
  "qrcode",
  "quick-xml 0.42.0",

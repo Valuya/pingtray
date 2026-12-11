@@ -64,7 +64,7 @@ impl SystemApp {
     fn unit(&self) -> Unit {
         match self.metric {
             Metric::Cpu | Metric::Pressure => Unit::Percent,
-            Metric::Memory | Metric::Zram | Metric::Swap => Unit::Bytes,
+            Metric::Memory | Metric::Zram | Metric::Swap | Metric::Space => Unit::Bytes,
             Metric::Network | Metric::Disk => Unit::BytesPerSec,
         }
     }
@@ -129,6 +129,12 @@ impl SystemApp {
                 curve("written", [0xff, 0xa3, 0x48], 2.0, |d| d.disk_write),
                 curve("tasks waited for I/O (pressure)", [0xff, 0xff, 0xff], 1.0, |d| d.psi_io),
             ],
+            Metric::Space => vec![
+                // samples from before disk space was recorded: none
+                curve("used", hue, 2.5, |d| if d.fs_used > 0.0 { d.fs_used } else { f64::NAN }),
+                curve("left", [0x57, 0xe3, 0x89], 1.5, |d| if d.fs_used > 0.0 { d.fs_avail } else { f64::NAN }),
+                curve("size", [0x9a, 0x99, 0x96], 1.0, |d| if d.fs_used > 0.0 { d.fs_used + d.fs_avail } else { f64::NAN }),
+            ],
             Metric::Pressure => vec![
                 curve("CPU", Metric::Cpu.rgb(), 2.0, |d| d.psi_cpu),
                 curve("memory", Metric::Memory.rgb(), 2.0, |d| d.psi_mem),
@@ -189,6 +195,11 @@ impl SystemApp {
             Metric::Disk => format!(
                 "read {}/s, written {}/s, I/O pressure {:.1} %",
                 bytes_short(d.disk_read), bytes_short(d.disk_write), d.psi_io
+            ),
+            Metric::Space if d.fs_used <= 0.0 => "system disk (/): not recorded yet, it is from pingtray's next start".to_string(),
+            Metric::Space => format!(
+                "system disk (/): {} left of {}, {:.0} % used",
+                g(d.fs_avail), g(d.fs_used + d.fs_avail), d.fs_used * 100.0 / (d.fs_used + d.fs_avail).max(1.0)
             ),
             Metric::Pressure => format!("CPU {:.1} %, memory {:.1} %, I/O {:.1} % of the time something waited", d.psi_cpu, d.psi_mem, d.psi_io),
         };
@@ -318,6 +329,10 @@ fn bucketed(samples: &[Detail], curves: &[Curve], from_s: f64, to_s: f64) -> Vec
     let mut key = i64::MIN;
     let mut n = 0.0;
     for d in samples {
+        // a curve without data then (NaN) leaves a gap, not a line at 0
+        if curves.iter().any(|c| (c.value)(d).is_nan()) {
+            continue;
+        }
         let k = d.ts_ms / span_ms;
         if k != key || out.is_empty() {
             if let Some(b) = out.last_mut() {

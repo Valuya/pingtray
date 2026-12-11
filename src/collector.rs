@@ -349,7 +349,11 @@ async fn start_system(cfg: &Config, config_path: &std::path::Path) {
             for (handle, sink, base, shown) in &mut icons {
                 let metric: Metric = base.metric;
                 let cols = history.columns(metric, now, columns, column_ms);
-                let svg = crate::svg_icon::metric(&reading.label(metric), &cols, history.ceiling(metric, &cols), metric.rgb(), height);
+                let svg = if metric == Metric::Space {
+                    crate::svg_icon::pie(&reading.label(metric), reading.value(metric), metric.rgb(), height)
+                } else {
+                    crate::svg_icon::metric(&reading.label(metric), &cols, history.ceiling(metric, &cols), metric.rgb(), height)
+                };
                 let icon_file = sink.write_svg(&svg).ok();
                 let status = reading.status(metric);
                 let now_shown = (icon_file.clone(), status.clone());

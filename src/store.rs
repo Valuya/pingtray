@@ -73,7 +73,7 @@ impl Bucket {
 }
 
 /// Bump when adding a migration step below.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
@@ -222,6 +222,16 @@ impl Store {
                  );",
             )?;
         }
+        if version < 8 {
+            self.conn.execute_batch(
+                "-- root file system, bytes (own table, as system_swap_io)
+                 CREATE TABLE IF NOT EXISTS system_fs (
+                     ts_ms    INTEGER PRIMARY KEY,
+                     used     REAL NOT NULL,
+                     avail    REAL NOT NULL
+                 );",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -350,13 +360,17 @@ impl Store {
         self.conn
             .prepare_cached("INSERT OR REPLACE INTO system_swap_io VALUES (?1, ?2, ?3)")?
             .execute(params![d.ts_ms, d.swap_in, d.swap_out])?;
+        self.conn
+            .prepare_cached("INSERT OR REPLACE INTO system_fs VALUES (?1, ?2, ?3)")?
+            .execute(params![d.ts_ms, d.fs_used, d.fs_avail])?;
         Ok(())
     }
 
     /// System samples in `[from_ms, to_ms)`, by time.
     pub fn system(&self, from_ms: i64, to_ms: i64) -> Result<Vec<crate::system::Detail>> {
-        let mut stmt = self.conn.prepare_cached("SELECT s.*, COALESCE(io.swap_in, 0), COALESCE(io.swap_out, 0) FROM system_sample s
-             LEFT JOIN system_swap_io io USING (ts_ms) WHERE s.ts_ms >= ?1 AND s.ts_ms < ?2 ORDER BY s.ts_ms")?;
+        let mut stmt = self.conn.prepare_cached("SELECT s.*, COALESCE(io.swap_in, 0), COALESCE(io.swap_out, 0),
+             COALESCE(fs.used, 0), COALESCE(fs.avail, 0) FROM system_sample s
+             LEFT JOIN system_swap_io io USING (ts_ms) LEFT JOIN system_fs fs USING (ts_ms) WHERE s.ts_ms >= ?1 AND s.ts_ms < ?2 ORDER BY s.ts_ms")?;
         let rows = stmt.query_map(params![from_ms, to_ms], |r| {
             let blob: Vec<u8> = r.get(5)?;
             Ok(crate::system::Detail {
@@ -382,6 +396,8 @@ impl Store {
                 psi_io: r.get(19)?,
                 swap_in: r.get(20)?,
                 swap_out: r.get(21)?,
+                fs_used: r.get(22)?,
+                fs_avail: r.get(23)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -389,6 +405,7 @@ impl Store {
 
     pub fn prune_system(&self, before_ms: i64) -> Result<usize> {
         self.conn.execute("DELETE FROM system_swap_io WHERE ts_ms < ?1", [before_ms])?;
+        self.conn.execute("DELETE FROM system_fs WHERE ts_ms < ?1", [before_ms])?;
         Ok(self.conn.execute("DELETE FROM system_sample WHERE ts_ms < ?1", [before_ms])?)
     }
 

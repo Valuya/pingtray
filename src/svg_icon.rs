@@ -350,9 +350,67 @@ pub fn metric(label: &str, columns: &[(Column, bool)], ceiling: f64, rgb: [u8; 3
     s
 }
 
+/// A number, then a pie of `used_pct` (0..=100): used in the metric's hue,
+/// orange below 10 % left, red below 5 %.
+pub fn pie(label: &str, used_pct: f64, rgb: [u8; 3], height: f64) -> String {
+    let h = height;
+    let text_w = h * 1.5;
+    let gap = h * 0.2;
+    let w = text_w + gap + h;
+    let used = (used_pct / 100.0).clamp(0.0, 1.0);
+    let color = match 1.0 - used {
+        left if left < 0.05 => "#e01b24".to_string(),
+        left if left < 0.10 => "#ff7800".to_string(),
+        _ => hex(rgb),
+    };
+    let mut s = String::new();
+    let _ = write!(
+        s,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0}" height="{h:.0}" viewBox="0 0 {w:.2} {h:.2}">"#
+    );
+    let size = if label.chars().count() > 3 { h * 0.55 } else { h * 0.68 };
+    let _ = write!(
+        s,
+        r#"<text x="{:.2}" y="{:.2}" text-anchor="end" font-family="{FONT}" font-weight="700" font-size="{size:.2}" fill="{WHITE}">{label}</text>"#,
+        text_w,
+        h * 0.5 + size * 0.36
+    );
+    let (cx, cy, r) = (text_w + gap + h / 2.0, h / 2.0, h / 2.0 - 0.75);
+    // what is left: a faint disc with a rim, so an almost full pie still reads
+    let _ = write!(
+        s,
+        r#"<circle cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}" fill="{WHITE}" fill-opacity="0.15" stroke="{color}" stroke-width="{:.2}"/>"#,
+        (h * 0.05).max(0.8)
+    );
+    if used >= 0.999 {
+        let _ = write!(s, r#"<circle cx="{cx:.2}" cy="{cy:.2}" r="{r:.2}" fill="{color}"/>"#);
+    } else if used > 0.001 {
+        // clockwise from twelve o'clock
+        let a = used * std::f64::consts::TAU;
+        let (x, y) = (cx + r * a.sin(), cy - r * a.cos());
+        let large = if used > 0.5 { 1 } else { 0 };
+        let _ = write!(
+            s,
+            r#"<path d="M{cx:.2},{cy:.2} L{cx:.2},{:.2} A{r:.2},{r:.2} 0 {large} 1 {x:.2},{y:.2} Z" fill="{color}"/>"#,
+            cy - r
+        );
+    }
+    s.push_str("</svg>");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pie_slices() {
+        let half = pie("94G", 50.0, [0xf6, 0xd3, 0x2d], 22.0);
+        assert!(half.contains(" A") && half.contains("#f6d32d"));
+        assert!(pie("9G", 92.0, [0, 0, 0], 22.0).contains("#ff7800"));
+        assert!(pie("1G", 99.9995, [0, 0, 0], 22.0).matches("<circle").count() == 2);
+        assert!(!pie("900G", 0.0, [0, 0, 0], 22.0).contains("<path"));
+    }
 
     #[test]
     fn icons_are_wide_svgs() {

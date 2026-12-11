@@ -69,7 +69,7 @@ the mouse.
 ## System icons
 
 Like indicator-multiload, one tray icon per metric, chosen in Settings →
-System: CPU and memory by default, also compressed RAM (zram), swap on disk, network, disk and pressure.
+System: CPU and memory by default, also compressed RAM (zram), swap on disk, network, disk I/O, disk space (a pie of the system disk) and pressure.
 Each shows a number and the last minutes as a graph in its own colour (never
 the green → red of connection quality). A white mark on top means something
 actually waited (Linux pressure stall information).
