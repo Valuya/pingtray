@@ -4,6 +4,7 @@ mod colors;
 mod config;
 mod daily;
 mod geoclue;
+mod hotspot;
 mod http_probe;
 mod icon;
 mod location;
@@ -80,6 +81,15 @@ enum Command {
         level: String,
         #[arg(long)]
         save: Option<PathBuf>,
+    },
+    /// Turn on a Samsung phone's hotspot over Bluetooth (Auto Hotspot, same account).
+    /// `setup` first, with the phone on adb, reads the account and keys from it.
+    Hotspot {
+        /// `setup`, or nothing to wake the hotspot.
+        action: Option<String>,
+        /// Also join it with NetworkManager.
+        #[arg(long)]
+        connect: bool,
     },
     /// Start pingtray with the desktop session (XDG autostart).
     Autostart {
@@ -200,6 +210,28 @@ fn main() -> Result<()> {
             viewer::run(cfg, config_path)
         }
         Command::Autostart { remove } => autostart(remove, &config_path),
+        Command::Hotspot { action, connect } => {
+            match action.as_deref() {
+                Some("setup") => hotspot::setup()?,
+                Some(other) => anyhow::bail!("unknown hotspot action {other} (setup, or nothing)"),
+                None => {
+                    // zbus serves our advertisement object on a Tokio runtime
+                    let rt = tokio::runtime::Runtime::new()?;
+                    let _guard = rt.enter();
+                    let hs = hotspot::wake(std::time::Duration::from_secs(40))?;
+                    println!("Hotspot on: {}", hs.ssid);
+                    if connect {
+                        let ok = std::process::Command::new("nmcli")
+                            .args(["device", "wifi", "connect", &hs.ssid, "password", &hs.password])
+                            .status()?;
+                        if !ok.success() {
+                            anyhow::bail!("nmcli could not join {}", hs.ssid);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         Command::Beep { level, save } => {
             use memalarm::Level;
             let level = match level.as_str() {
