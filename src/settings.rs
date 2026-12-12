@@ -192,6 +192,20 @@ impl SettingsApp {
             ui.add(egui::DragValue::new(&mut self.cfg.bad_ms).range(1.0..=10_000.0).suffix(" ms"));
             ui.end_row();
         });
+        ui.add_space(14.0);
+        ui.heading("Phone hotspot");
+        if crate::hotspot::configured() {
+            ui.checkbox(&mut self.cfg.hotspot.auto, "Turn on my Samsung phone's hotspot when there is no network");
+            ui.weak(
+                "After 20 s without any connection while Wi-Fi is on, the phone's hotspot is switched on over \
+                 Bluetooth and joined (Samsung Auto Hotspot, same account). The ping icon's menu can also do it by hand.",
+            );
+        } else {
+            ui.weak(
+                "To turn on a Samsung phone's hotspot from here (Auto Hotspot), connect the phone with adb once and \
+                 run `pingtray hotspot setup`.",
+            );
+        }
     }
 
     fn tray(&mut self, ui: &mut egui::Ui) {

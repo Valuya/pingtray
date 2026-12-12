@@ -219,6 +219,13 @@ mod sni {
                 }
                 .into(),
                 StandardItem {
+                    label: "Turn on phone hotspot".into(),
+                    visible: crate::hotspot::configured(),
+                    activate: Box::new(|t: &mut Self| spawn_self(&t.0.config_path, &["hotspot", "--connect", "--notify"])),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
                     label: "Add note…".into(),
                     activate: Box::new(|t: &mut Self| open_note(&t.0.config_path)),
                     ..Default::default()

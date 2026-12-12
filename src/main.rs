@@ -90,6 +90,9 @@ enum Command {
         /// Also join it with NetworkManager.
         #[arg(long)]
         connect: bool,
+        /// Report the outcome as a desktop notification.
+        #[arg(long)]
+        notify: bool,
     },
     /// Start pingtray with the desktop session (XDG autostart).
     Autostart {
@@ -210,25 +213,25 @@ fn main() -> Result<()> {
             viewer::run(cfg, config_path)
         }
         Command::Autostart { remove } => autostart(remove, &config_path),
-        Command::Hotspot { action, connect } => {
+        Command::Hotspot { action, connect, notify } => {
             match action.as_deref() {
                 Some("setup") => hotspot::setup()?,
                 Some(other) => anyhow::bail!("unknown hotspot action {other} (setup, or nothing)"),
-                None => {
-                    // zbus serves our advertisement object on a Tokio runtime
-                    let rt = tokio::runtime::Runtime::new()?;
-                    let _guard = rt.enter();
-                    let hs = hotspot::wake(std::time::Duration::from_secs(40))?;
-                    println!("Hotspot on: {}", hs.ssid);
-                    if connect {
-                        let ok = std::process::Command::new("nmcli")
-                            .args(["device", "wifi", "connect", &hs.ssid, "password", &hs.password])
-                            .status()?;
-                        if !ok.success() {
-                            anyhow::bail!("nmcli could not join {}", hs.ssid);
+                None => match hotspot::wake_and_join(connect) {
+                    Ok(ssid) => {
+                        let what = if connect { format!("Connected to {ssid}") } else { format!("Hotspot on: {ssid}") };
+                        println!("{what}");
+                        if notify {
+                            hotspot::notify("Phone hotspot", &what);
                         }
                     }
-                }
+                    Err(e) => {
+                        if notify {
+                            hotspot::notify("Phone hotspot failed", &format!("{e:#}"));
+                        }
+                        return Err(e);
+                    }
+                },
             }
             Ok(())
         }

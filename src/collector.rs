@@ -422,6 +422,7 @@ pub async fn run(cfg: Config, config_path: PathBuf, with_tray: bool) -> Result<(
     watch_config(config_path.clone());
     exit_on_signals();
     crate::memalarm::spawn(cfg.memory_alarm.clone());
+    crate::hotspot::spawn_auto(cfg.hotspot.clone(), config_path.clone());
 
     let (tx, mut rx) = mpsc::channel::<Sample>(256);
     pinger::spawn_http(cfg.clone(), tx.clone());

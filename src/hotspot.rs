@@ -194,6 +194,18 @@ impl Advert {
         "peripheral".into()
     }
 
+    /// Fast, ms: with its screen off the phone listens 34 ms every 1.95 s,
+    /// and the kernel's default (1.28 s) would rarely meet that.
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn min_interval(&self) -> u32 {
+        20
+    }
+
+    #[zbus(property(emits_changed_signal = "const"))]
+    fn max_interval(&self) -> u32 {
+        30
+    }
+
     #[zbus(property(emits_changed_signal = "const"))]
     fn manufacturer_data(&self) -> HashMap<u16, OwnedValue> {
         HashMap::from([(SAMSUNG, Value::from(self.data.clone()).try_into().expect("no fd"))])
@@ -320,6 +332,70 @@ pub fn wake(timeout: Duration) -> Result<Hotspot> {
     result
 }
 
+/// Whether manufacturer data (a{qv}) is the phone's MHS answer for us.
+fn is_answer(md: &OwnedValue, want: &[u8]) -> bool {
+    let Ok(md) = md.try_clone().map(HashMap::<u16, Vec<u8>>::try_from) else { return false };
+    md.ok()
+        .and_then(|m| m.get(&SAMSUNG).cloned())
+        .is_some_and(|d| d.len() > 10 && d[1] == 0x12 && d[10] == 0x02 && &d[2..6] == want)
+}
+
+/// Every advertisement BlueZ reports, as it comes: the phone's answer and
+/// its scan response share a company id, so the device's stored
+/// ManufacturerData is mostly the scan response, without our account.
+fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::Receiver<OwnedObjectPath>> {
+    use zbus::blocking::MessageIterator;
+    use zbus::message::Type;
+    let want = guid_hash.to_le_bytes()[..4].to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rules = [
+        zbus::MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.bluez")?
+            .interface("org.freedesktop.DBus.Properties")?
+            .member("PropertiesChanged")?
+            .build(),
+        zbus::MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.bluez")?
+            .interface("org.freedesktop.DBus.ObjectManager")?
+            .member("InterfacesAdded")?
+            .build(),
+    ];
+    for rule in rules {
+        let iter = MessageIterator::for_match_rule(rule, conn, Some(256))?;
+        let (tx, want) = (tx.clone(), want.clone());
+        std::thread::spawn(move || {
+            for msg in iter.flatten() {
+                let body = msg.body();
+                let found = if let Ok((iface, changed, _)) =
+                    body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                {
+                    (iface == "org.bluez.Device1" && changed.get("ManufacturerData").is_some_and(|m| is_answer(m, &want)))
+                        .then(|| msg.header().path().map(|p| OwnedObjectPath::from(p.to_owned())))
+                        .flatten()
+                } else if let Ok((path, ifaces)) =
+                    body.deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
+                {
+                    ifaces
+                        .get("org.bluez.Device1")
+                        .and_then(|d| d.get("ManufacturerData"))
+                        .is_some_and(|m| is_answer(m, &want))
+                        .then_some(path)
+                } else {
+                    None
+                };
+                if let Some(p) = found
+                    && tx.send(p).is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    Ok(rx)
+}
+
 /// Devices BlueZ remembers from earlier runs, ours or not: their data may be
 /// stale, and a link to one made before the phone heard us has no service.
 fn forget_stale(conn: &Connection, ad: &Proxy, guid_hash: i64) -> Result<()> {
@@ -346,10 +422,14 @@ fn talk(conn: &Connection, adapter: &OwnedObjectPath, secrets: &Secrets, timeout
     let ad = Proxy::new(conn, "org.bluez", adapter.as_str(), "org.bluez.Adapter1")?;
     let filter = HashMap::from([("Transport", Value::from("le")), ("DuplicateData", Value::from(true))]);
     ad.call::<_, _, ()>("SetDiscoveryFilter", &(filter,))?;
+    let answers = watch_answers(conn, secrets.guid_hash)?;
     loop {
         forget_stale(conn, &ad, secrets.guid_hash)?;
         ad.call::<_, _, ()>("StartDiscovery", &())?;
         let phone = loop {
+            if let Ok(p) = answers.recv_timeout(Duration::from_millis(300)) {
+                break p;
+            }
             if let Some(p) = phone_in(&objects(conn)?, secrets.guid_hash) {
                 break p;
             }
@@ -357,8 +437,8 @@ fn talk(conn: &Connection, adapter: &OwnedObjectPath, secrets: &Secrets, timeout
                 let _ = ad.call::<_, _, ()>("StopDiscovery", &());
                 bail!("the phone did not answer (Bluetooth on, Auto Hotspot on, same Samsung account?)");
             }
-            std::thread::sleep(Duration::from_millis(300));
         };
+        while answers.try_recv().is_ok() {}
         let _ = ad.call::<_, _, ()>("StopDiscovery", &());
         tracing::info!("{:.1} s: phone found: {}", secs(), phone.as_str());
         let dev = Proxy::new(conn, "org.bluez", phone.as_str(), "org.bluez.Device1")?;
@@ -454,4 +534,102 @@ mod tests {
         let h = parse_status(&b).unwrap();
         assert_eq!((h.ssid.as_str(), h.password.as_str(), h.enabled), ("Net", "pw", true));
     }
+}
+
+// ---- from the desktop ----
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotspotConfig {
+    /// Wake and join the phone's hotspot when there is no network.
+    pub auto: bool,
+}
+
+/// Whether `pingtray hotspot setup` has been done.
+pub fn configured() -> bool {
+    secrets_path().exists()
+}
+
+/// A desktop notification (best effort).
+pub fn notify(summary: &str, body: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=pingtray", "--icon=network-wireless-hotspot", summary, body])
+        .status();
+}
+
+/// No network at all while Wi-Fi is on and free: Wi-Fi disconnected (not
+/// switched off, which NetworkManager calls "unavailable") and no
+/// connectivity through anything else either.
+fn offline() -> bool {
+    let nmcli = |args: &[&str]| {
+        std::process::Command::new("nmcli")
+            .args(args)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let wifi_free = nmcli(&["-t", "-f", "TYPE,STATE", "device"]).lines().any(|l| l == "wifi:disconnected");
+    wifi_free && nmcli(&["networking", "connectivity"]).trim() == "none"
+}
+
+/// Watches for "no network" and then runs `pingtray hotspot --connect
+/// --notify` (its own process: the Bluetooth exchange blocks for seconds).
+pub fn spawn_auto(cfg: HotspotConfig, config_path: PathBuf) {
+    if !cfg.auto {
+        return;
+    }
+    const CHECK: Duration = Duration::from_secs(5);
+    const OFFLINE_FOR: u32 = 4; // 20 s
+    const RETRY_AFTER: Duration = Duration::from_secs(300);
+    std::thread::spawn(move || {
+        let mut offline_checks = 0;
+        let mut last_try: Option<Instant> = None;
+        loop {
+            std::thread::sleep(CHECK);
+            if !configured() {
+                continue;
+            }
+            offline_checks = if offline() { offline_checks + 1 } else { 0 };
+            if offline_checks < OFFLINE_FOR || last_try.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                continue;
+            }
+            last_try = Some(Instant::now());
+            offline_checks = 0;
+            tracing::info!("no network: waking the phone's hotspot");
+            let Ok(exe) = crate::tray::own_exe() else { continue };
+            let _ = std::process::Command::new(exe)
+                .arg("--config")
+                .arg(&config_path)
+                .args(["hotspot", "--connect", "--notify"])
+                .status();
+        }
+    });
+}
+
+/// Wakes the hotspot and, with `join`, connects to it (the network may take
+/// a few seconds to show up in a scan). Returns its name.
+pub fn wake_and_join(join: bool) -> Result<String> {
+    // zbus serves our advertisement object on a Tokio runtime
+    let rt = tokio::runtime::Runtime::new()?;
+    let hs = {
+        let _guard = rt.enter();
+        wake(Duration::from_secs(40))?
+    };
+    if join {
+        let started = Instant::now();
+        loop {
+            let out = std::process::Command::new("nmcli")
+                .args(["device", "wifi", "connect", &hs.ssid, "password", &hs.password])
+                .output()?;
+            if out.status.success() {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                bail!("could not join {}: {}", hs.ssid, String::from_utf8_lossy(&out.stderr).trim());
+            }
+            let _ = std::process::Command::new("nmcli").args(["device", "wifi", "rescan"]).status();
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+    Ok(hs.ssid)
 }

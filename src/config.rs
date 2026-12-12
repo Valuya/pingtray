@@ -64,6 +64,8 @@ pub struct Config {
     /// This computer's load: one tray icon per metric.
     pub system: crate::system::SystemConfig,
     pub memory_alarm: crate::memalarm::MemoryAlarmConfig,
+    /// Samsung phone hotspot (Auto Hotspot).
+    pub hotspot: crate::hotspot::HotspotConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,6 +98,7 @@ impl Default for Config {
             power: crate::power::PowerConfig::default(),
             system: crate::system::SystemConfig::default(),
             memory_alarm: crate::memalarm::MemoryAlarmConfig::default(),
+            hotspot: crate::hotspot::HotspotConfig::default(),
         }
     }
 }
