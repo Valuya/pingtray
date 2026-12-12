@@ -332,18 +332,32 @@ pub fn wake(timeout: Duration) -> Result<Hotspot> {
     result
 }
 
-/// Whether manufacturer data (a{qv}) is the phone's MHS answer for us.
-fn is_answer(md: &OwnedValue, want: &[u8]) -> bool {
-    let Ok(md) = md.try_clone().map(HashMap::<u16, Vec<u8>>::try_from) else { return false };
-    md.ok()
-        .and_then(|m| m.get(&SAMSUNG).cloned())
-        .is_some_and(|d| d.len() > 10 && d[1] == 0x12 && d[10] == 0x02 && &d[2..6] == want)
+/// Whether manufacturer data (a{qv}) is the phone's MHS answer for us
+/// (`Some(true)`), or an Auto Hotspot scan response, which carries the end
+/// of the phone's name instead of the account (`Some(false)`).
+fn is_answer(md: &OwnedValue, want: &[u8]) -> Option<bool> {
+    let Ok(md) = md.try_clone().map(HashMap::<u16, Vec<u8>>::try_from) else { return None };
+    let d = md.ok().and_then(|m| m.get(&SAMSUNG).cloned());
+    if let Some(d) = &d
+        && d.get(1) == Some(&0x12)
+    {
+        tracing::debug!("Samsung 01 12 advertisement: {}", d.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+    let d = d?;
+    if d.len() <= 10 || d[0] != 0x01 || d[1] != 0x12 {
+        return None;
+    }
+    match d[10] {
+        0x02 => (&d[2..6] == want).then_some(true),
+        0x01 => None, // another client asking
+        _ => Some(false),
+    }
 }
 
 /// Every advertisement BlueZ reports, as it comes: the phone's answer and
 /// its scan response share a company id, so the device's stored
 /// ManufacturerData is mostly the scan response, without our account.
-fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::Receiver<OwnedObjectPath>> {
+fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::Receiver<(OwnedObjectPath, bool)>> {
     use zbus::blocking::MessageIterator;
     use zbus::message::Type;
     let want = guid_hash.to_le_bytes()[..4].to_vec();
@@ -371,17 +385,19 @@ fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::R
                 let found = if let Ok((iface, changed, _)) =
                     body.deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
                 {
-                    (iface == "org.bluez.Device1" && changed.get("ManufacturerData").is_some_and(|m| is_answer(m, &want)))
-                        .then(|| msg.header().path().map(|p| OwnedObjectPath::from(p.to_owned())))
-                        .flatten()
+                    changed
+                        .get("ManufacturerData")
+                        .filter(|_| iface == "org.bluez.Device1")
+                        .and_then(|m| is_answer(m, &want))
+                        .and_then(|exact| Some((OwnedObjectPath::from(msg.header().path()?.to_owned()), exact)))
                 } else if let Ok((path, ifaces)) =
                     body.deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
                 {
                     ifaces
                         .get("org.bluez.Device1")
                         .and_then(|d| d.get("ManufacturerData"))
-                        .is_some_and(|m| is_answer(m, &want))
-                        .then_some(path)
+                        .and_then(|m| is_answer(m, &want))
+                        .map(|exact| (path, exact))
                 } else {
                     None
                 };
@@ -426,8 +442,21 @@ fn talk(conn: &Connection, adapter: &OwnedObjectPath, secrets: &Secrets, timeout
     loop {
         forget_stale(conn, &ad, secrets.guid_hash)?;
         ad.call::<_, _, ()>("StartDiscovery", &())?;
+        let scanning = Instant::now();
+        let mut candidate = None;
         let phone = loop {
-            if let Ok(p) = answers.recv_timeout(Duration::from_millis(300)) {
+            match answers.recv_timeout(Duration::from_millis(300)) {
+                Ok((p, true)) => break p,
+                Ok((p, false)) => candidate = candidate.or(Some(p)),
+                Err(_) => {}
+            }
+            // BlueZ mostly reports the scan response, which has no account:
+            // settle for it when the full answer does not come through (a
+            // phone on another account refuses the encrypted id anyway)
+            if scanning.elapsed() > Duration::from_secs(2)
+                && let Some(p) = candidate.take()
+            {
+                tracing::info!("{:.1} s: going by the scan response", secs());
                 break p;
             }
             if let Some(p) = phone_in(&objects(conn)?, secrets.guid_hash) {
