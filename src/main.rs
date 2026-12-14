@@ -3,6 +3,7 @@ mod collector;
 mod colors;
 mod config;
 mod daily;
+mod dyndns;
 mod geoclue;
 mod hotspot;
 mod http_probe;
@@ -82,6 +83,8 @@ enum Command {
         #[arg(long)]
         save: Option<PathBuf>,
     },
+    /// Point the dynamic DNS name at this computer now ([dyndns] in the config).
+    Dyndns,
     /// Turn on a Samsung phone's hotspot over Bluetooth (Auto Hotspot, same account).
     /// `setup` first, with the phone on adb, reads the account and keys from it.
     Hotspot {
@@ -213,6 +216,13 @@ fn main() -> Result<()> {
             viewer::run(cfg, config_path)
         }
         Command::Autostart { remove } => autostart(remove, &config_path),
+        Command::Dyndns => {
+            let ip = dyndns::current_ip().context("no network")?;
+            let host = cfg.dyndns.active_hostname().context("dynamic DNS is off ([dyndns] enabled, hostname)")?;
+            dyndns::update(&cfg.dyndns, ip)?;
+            println!("{host} -> {ip}");
+            Ok(())
+        }
         Command::Hotspot { action, connect, notify } => {
             match action.as_deref() {
                 Some("setup") => println!("{}", hotspot::setup()?),

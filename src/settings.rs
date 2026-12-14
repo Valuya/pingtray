@@ -403,13 +403,24 @@ impl SettingsApp {
             let owntracks = format!("http://{host}:{port}/pub");
             // the name this computer announces on every network (mDNS):
             // stable, unlike its address
-            let by_name = local_name().map(|n| format!("http://{n}:{port}/pub"));
+            // with dynamic DNS, a name that works even on the phone's own hotspot
+            let fixed = self.cfg.dyndns.active_hostname().map(str::to_string);
+            let by_name = fixed
+                .as_ref()
+                .map(|h| format!("http://{h}:{port}/pub"))
+                .or_else(|| local_name().map(|n| format!("http://{n}:{port}/pub")));
             let gpslogger = format!(
                 "http://{host}:{port}/log?token={token}&lat=%LAT&lon=%LON&acc=%ACC&spd=%SPD&time=%TIME"
             );
             if let Some(url) = &by_name {
-                copy_row(ui, "OwnTracks: mode HTTP, this URL, password = token (works on any network, no internet needed)", url);
-                if let (Some(want), Some(now)) = (local_name(), &self.announced)
+                let how = if fixed.is_some() {
+                    "OwnTracks: mode HTTP, this URL, password = token (any network)"
+                } else {
+                    "OwnTracks: mode HTTP, this URL, password = token (same Wi-Fi)"
+                };
+                copy_row(ui, how, url);
+                if fixed.is_none()
+                    && let (Some(want), Some(now)) = (local_name(), &self.announced)
                     && &want != now
                 {
                     ui.label(
@@ -438,6 +449,8 @@ impl SettingsApp {
             }
             copy_row(ui, "GPSLogger (custom URL)", &gpslogger);
         }
+        ui.add_space(10.0);
+        dyndns_ui(ui, &mut self.cfg.dyndns);
         ui.add_space(6.0);
         let mut watch = loc.watch_dir.is_some();
         if ui.checkbox(&mut watch, "Import position files from a folder (GPX, CSV, OwnTracks)").changed() {
@@ -755,4 +768,89 @@ mod tests {
         assert_eq!(serialize(&back), text);
         assert_eq!(back.targets[0].host, "130.104.1.1");
     }
+}
+
+/// Dynamic DNS: one fixed name for this computer, on any network.
+fn dyndns_ui(ui: &mut egui::Ui, d: &mut crate::dyndns::DynDnsConfig) {
+    use crate::dyndns::Provider;
+    ui.label(RichText::new("A fixed name for this computer (dynamic DNS)").strong());
+    ui.weak(
+        "The phone finds this computer by name, also on the phone's own hotspot, where .local names do not \
+         work. pingtray points the name at this computer's current address (a private one is fine) whenever \
+         it changes. Some home routers refuse names pointing at private addresses (rebinding protection).",
+    );
+    ui.checkbox(&mut d.enabled, "Keep a DNS name pointing at this computer");
+    if !d.enabled {
+        return;
+    }
+    let secret = |ui: &mut egui::Ui, v: &mut String| {
+        ui.add(egui::TextEdit::singleline(v).password(true).desired_width(320.0));
+    };
+    egui::Grid::new("dyndns").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Service");
+        egui::ComboBox::from_id_salt("dyndns_provider").selected_text(d.provider.label()).show_ui(ui, |ui| {
+            for p in Provider::ALL {
+                ui.selectable_value(&mut d.provider, p, p.label());
+            }
+        });
+        ui.end_row();
+        ui.label("Name");
+        let hint = if d.provider == Provider::Duckdns { "name.duckdns.org" } else { "pingtray.example.com" };
+        ui.add(egui::TextEdit::singleline(&mut d.hostname).hint_text(hint).desired_width(320.0));
+        ui.end_row();
+        match d.provider {
+            Provider::Ovh => {
+                ui.label("Endpoint");
+                ui.add(egui::TextEdit::singleline(&mut d.ovh_endpoint).hint_text("eu").desired_width(60.0));
+                ui.end_row();
+                ui.label("Application key");
+                ui.add(egui::TextEdit::singleline(&mut d.ovh_application_key).desired_width(320.0));
+                ui.end_row();
+                ui.label("Application secret");
+                secret(ui, &mut d.ovh_application_secret);
+                ui.end_row();
+                ui.label("Consumer key");
+                secret(ui, &mut d.ovh_consumer_key);
+                ui.end_row();
+                ui.label("Record id");
+                let mut id = d.ovh_record_id.map(|i| i.to_string()).unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut id).hint_text("5455875263").desired_width(140.0)).changed() {
+                    d.ovh_record_id = id.trim().parse().ok();
+                }
+                ui.end_row();
+            }
+            Provider::Dyndns2 => {
+                ui.label("Update URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.update_url)
+                        .hint_text("https://www.ovh.com/nic/update")
+                        .desired_width(320.0),
+                );
+                ui.end_row();
+                ui.label("User name");
+                ui.add(egui::TextEdit::singleline(&mut d.username).desired_width(320.0));
+                ui.end_row();
+                ui.label("Password");
+                secret(ui, &mut d.password);
+                ui.end_row();
+            }
+            Provider::Duckdns => {
+                ui.label("Token");
+                secret(ui, &mut d.token);
+                ui.end_row();
+            }
+        }
+    });
+    match d.provider {
+        Provider::Ovh => ui.weak(
+            "Create an A record for the name (TTL 60) and a key allowed only GET and PUT on \
+             /domain/zone/<zone>/record/<id> and POST on /domain/zone/<zone>/refresh.",
+        ),
+        Provider::Dyndns2 => ui.weak("OVH DynHost: https://www.ovh.com/nic/update with the DynHost login of the name."),
+        Provider::Duckdns => ui.weak("The token from duckdns.org, for a name already created there."),
+    };
+    match crate::dyndns::last_status() {
+        Some(s) => ui.label(format!("Last update: {s}")),
+        None => ui.weak("Not updated yet: pingtray does it after Save, then whenever the address changes."),
+    };
 }

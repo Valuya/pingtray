@@ -107,6 +107,17 @@ at the border does not nag. Thresholds in Settings → System
 (`[memory_alarm]` in the config); the memory icon's menu mutes it.
 `pingtray beep critical` plays a tone, `--save file.wav` writes it.
 
+## A fixed name for this computer (dynamic DNS)
+
+Phones reach pingtray by URL to send positions. `.local` names work on a
+shared Wi-Fi but not when the phone is the hotspot itself, so pingtray can
+keep a DNS name pointing at this computer's current address (a private one is
+fine): Settings → Phone positions. Services: the OVH API (with a key limited
+to the one record: GET and PUT on `/domain/zone/<zone>/record/<id>`, POST on
+`/domain/zone/<zone>/refresh`), the dyndns2 protocol (OVH DynHost, No-IP,
+Dynu…), DuckDNS. The URLs and QR codes then use that name.
+`pingtray dyndns` updates it right away.
+
 ## Phone hotspot (Samsung, Linux)
 
 pingtray can switch on a Samsung phone's hotspot over Bluetooth and join it,

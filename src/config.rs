@@ -66,6 +66,8 @@ pub struct Config {
     pub memory_alarm: crate::memalarm::MemoryAlarmConfig,
     /// Samsung phone hotspot (Auto Hotspot).
     pub hotspot: crate::hotspot::HotspotConfig,
+    /// Keep a DNS name pointing at this computer (dynamic DNS).
+    pub dyndns: crate::dyndns::DynDnsConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -99,6 +101,7 @@ impl Default for Config {
             system: crate::system::SystemConfig::default(),
             memory_alarm: crate::memalarm::MemoryAlarmConfig::default(),
             hotspot: crate::hotspot::HotspotConfig::default(),
+            dyndns: crate::dyndns::DynDnsConfig::default(),
         }
     }
 }
