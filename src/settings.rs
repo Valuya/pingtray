@@ -814,7 +814,7 @@ fn dyndns_ui(ui: &mut egui::Ui, d: &mut crate::dyndns::DynDnsConfig) {
                 ui.end_row();
                 ui.label("Record id");
                 let mut id = d.ovh_record_id.map(|i| i.to_string()).unwrap_or_default();
-                if ui.add(egui::TextEdit::singleline(&mut id).hint_text("5455875263").desired_width(140.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut id).hint_text("123456789").desired_width(140.0)).changed() {
                     d.ovh_record_id = id.trim().parse().ok();
                 }
                 ui.end_row();

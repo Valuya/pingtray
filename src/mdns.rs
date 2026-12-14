@@ -24,7 +24,7 @@ pub fn hostname() -> Option<String> {
     (!h.is_empty()).then_some(h)
 }
 
-/// The name avahi currently announces, e.g. "ymajoros.local".
+/// The name avahi currently announces, e.g. "laptop.local".
 pub fn announced() -> Option<String> {
     let conn = Connection::system().ok()?;
     server(&conn).ok()?.call("GetHostNameFqdn", &()).ok()
