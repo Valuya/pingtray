@@ -107,6 +107,18 @@ at the border does not nag. Thresholds in Settings → System
 (`[memory_alarm]` in the config); the memory icon's menu mutes it.
 `pingtray beep critical` plays a tone, `--save file.wav` writes it.
 
+## Phone hotspot (Samsung, Linux)
+
+pingtray can switch on a Samsung phone's hotspot over Bluetooth and join it,
+the way a Samsung tablet does with Auto Hotspot (same Samsung account). Set it
+up once in Settings → Pinging → Phone hotspot: turn on Wireless debugging on
+the phone (same Wi-Fi), paste the pairing address and code, and press
+"Set up from phone". It reads the account and the phone's keys over adb and
+keeps them in `autohotspot.json` (private to you). Then the ping icon's menu
+has "Turn on phone hotspot", and an option turns it on by itself after 20 s
+without any network. The keys last a few months: set up again when they
+expire. Command line: `pingtray hotspot setup`, `pingtray hotspot --connect`.
+
 ## Battery charging (Linux)
 
 Settings → Power. The battery icon's menu picks the mode:

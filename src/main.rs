@@ -215,7 +215,7 @@ fn main() -> Result<()> {
         Command::Autostart { remove } => autostart(remove, &config_path),
         Command::Hotspot { action, connect, notify } => {
             match action.as_deref() {
-                Some("setup") => hotspot::setup()?,
+                Some("setup") => println!("{}", hotspot::setup()?),
                 Some(other) => anyhow::bail!("unknown hotspot action {other} (setup, or nothing)"),
                 None => match hotspot::wake_and_join(connect) {
                     Ok(ssid) => {

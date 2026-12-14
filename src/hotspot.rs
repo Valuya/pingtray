@@ -44,6 +44,9 @@ pub struct Secrets {
     guid_hash: i64,
     /// (valid until, ms since epoch; key string), in the phone's order.
     keys: Vec<(i64, String)>,
+    /// The phone's Bluetooth name, to recognise its scan response.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 fn secrets_path() -> PathBuf {
@@ -140,13 +143,69 @@ fn parse_keys(value: &str) -> Vec<(i64, String)> {
     lines.chunks(2).filter_map(|p| Some((p.first()?.parse().ok()?, p.get(1)?.to_string()))).collect()
 }
 
-/// Reads the account id and keys from the phone (adb, connected and
-/// authorised), checks them, and stores them privately.
-pub fn setup() -> Result<()> {
-    let rows = provider_rows(&adb(&["shell", "content", "query", "--uri", PROVIDER])?);
+/// Devices adb is connected to and authorised on.
+fn adb_devices() -> Vec<String> {
+    adb(&["devices"])
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.strip_suffix("\tdevice").map(str::to_string))
+        .collect()
+}
+
+/// Pairs adb with a phone over Wi-Fi: the address and 6-digit code shown by
+/// Developer options > Wireless debugging > Pair device with pairing code.
+pub fn adb_pair(address: &str, code: &str) -> Result<()> {
+    let out = adb(&["pair", address.trim(), code.trim()])?;
+    if !out.contains("Successfully paired") {
+        bail!("pairing refused: {}", out.trim());
+    }
+    Ok(())
+}
+
+/// Connects adb to phones announcing wireless debugging on this network
+/// (after pairing, or when the connection dropped), for up to 10 s.
+fn reach_phones() -> Vec<String> {
+    let started = Instant::now();
+    loop {
+        let found = adb_devices();
+        if !found.is_empty() || started.elapsed() > Duration::from_secs(10) {
+            return found;
+        }
+        for line in adb(&["mdns", "services"]).unwrap_or_default().lines() {
+            if line.contains("_adb-tls-connect._tcp")
+                && let Some(addr) = line.split_whitespace().last()
+            {
+                let _ = adb(&["connect", addr]);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Reads the account id and keys from the phone (adb over Wi-Fi or USB,
+/// already paired), checks them, and stores them privately. Returns what
+/// was saved, in a sentence.
+pub fn setup() -> Result<String> {
+    let phones = reach_phones();
+    if phones.is_empty() {
+        bail!("no phone on adb: turn on Wireless debugging on the phone, on the same Wi-Fi, and pair it once");
+    }
+    let mut last_err = None;
+    for serial in &phones {
+        match setup_from(serial) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.expect("at least one phone"))
+}
+
+fn setup_from(serial: &str) -> Result<String> {
+    let sh = |args: &[&str]| adb(&[&["-s", serial, "shell"], args].concat());
+    let rows = provider_rows(&sh(&["content", "query", "--uri", PROVIDER])?);
     let get = |n: &str| rows.get(n).map(|s| s.trim().to_string()).with_context(|| format!("{n} not on the phone"));
-    let accounts = adb(&["shell", "dumpsys", "account"])?;
-    let email = accounts
+    let email = sh(&["dumpsys", "account"])?
         .lines()
         .find_map(|l| l.split("Account {name=").nth(1)?.strip_suffix(", type=com.osp.app.signin}").map(str::to_string))
         .context("no Samsung account on the phone")?;
@@ -156,11 +215,15 @@ pub fn setup() -> Result<()> {
         bail!("the account id does not match the phone's hash");
     }
     let keys = parse_keys(rows.get("smart_tethering_AES_keys").map(String::as_str).unwrap_or(""));
-    let now = crate::pinger::now_ms();
-    if key_at(&keys, now).is_none() {
+    if key_at(&keys, crate::pinger::now_ms()).is_none() {
         bail!("the phone has no current Auto Hotspot key (open Hotspot settings on it once, online)");
     }
-    let secrets = Secrets { guid, guid_hash, keys };
+    // the name its Bluetooth advertises, else the device name
+    let name = [["secure", "bluetooth_name"], ["global", "device_name"]].iter().find_map(|[ns, key]| {
+        let n = sh(&["settings", "get", ns, key]).ok()?.trim().to_string();
+        (!n.is_empty() && n != "null").then_some(n)
+    });
+    let secrets = Secrets { guid, guid_hash, keys, name };
     let path = secrets_path();
     std::fs::write(&path, serde_json::to_string(&secrets)?)?;
     #[cfg(unix)]
@@ -168,14 +231,23 @@ pub fn setup() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
-    let last = secrets.keys.iter().map(|k| k.0).max().unwrap_or(0);
-    println!(
-        "Saved in {}: account found, {} keys, usable until {}.",
-        path.display(),
+    Ok(format!(
+        "Set up with {}: {} keys, usable until {}.",
+        secrets.name.as_deref().unwrap_or("the phone"),
         secrets.keys.len(),
-        chrono::DateTime::from_timestamp_millis(last).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
-    );
-    Ok(())
+        valid_until(&secrets)
+    ))
+}
+
+fn valid_until(s: &Secrets) -> String {
+    let last = s.keys.iter().map(|k| k.0).max().unwrap_or(0);
+    chrono::DateTime::from_timestamp_millis(last).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+/// What setup saved, in a sentence, if it was done.
+pub fn summary() -> Option<String> {
+    let s: Secrets = serde_json::from_str(&std::fs::read_to_string(secrets_path()).ok()?).ok()?;
+    Some(format!("{}: keys usable until {}.", s.name.as_deref().unwrap_or("Phone set up"), valid_until(&s)))
 }
 
 // ---- Bluetooth ----
@@ -335,7 +407,7 @@ pub fn wake(timeout: Duration) -> Result<Hotspot> {
 /// Whether manufacturer data (a{qv}) is the phone's MHS answer for us
 /// (`Some(true)`), or an Auto Hotspot scan response, which carries the end
 /// of the phone's name instead of the account (`Some(false)`).
-fn is_answer(md: &OwnedValue, want: &[u8]) -> Option<bool> {
+fn is_answer(md: &OwnedValue, want: &[u8], name: Option<&[u8]>) -> Option<bool> {
     let Ok(md) = md.try_clone().map(HashMap::<u16, Vec<u8>>::try_from) else { return None };
     let d = md.ok().and_then(|m| m.get(&SAMSUNG).cloned());
     if let Some(d) = &d
@@ -350,14 +422,19 @@ fn is_answer(md: &OwnedValue, want: &[u8]) -> Option<bool> {
     match d[10] {
         0x02 => (&d[2..6] == want).then_some(true),
         0x01 => None, // another client asking
-        _ => Some(false),
+        // the scan response: from byte 7, (the end of) the phone's name
+        _ => {
+            let tail: Vec<u8> = d[7..].iter().copied().take_while(|b| *b != 0).collect();
+            let theirs = name.is_none_or(|n| !tail.is_empty() && n.windows(tail.len()).any(|w| w == tail));
+            theirs.then_some(false)
+        }
     }
 }
 
 /// Every advertisement BlueZ reports, as it comes: the phone's answer and
 /// its scan response share a company id, so the device's stored
 /// ManufacturerData is mostly the scan response, without our account.
-fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::Receiver<(OwnedObjectPath, bool)>> {
+fn watch_answers(conn: &Connection, guid_hash: i64, name: Option<String>) -> Result<std::sync::mpsc::Receiver<(OwnedObjectPath, bool)>> {
     use zbus::blocking::MessageIterator;
     use zbus::message::Type;
     let want = guid_hash.to_le_bytes()[..4].to_vec();
@@ -378,7 +455,7 @@ fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::R
     ];
     for rule in rules {
         let iter = MessageIterator::for_match_rule(rule, conn, Some(256))?;
-        let (tx, want) = (tx.clone(), want.clone());
+        let (tx, want, name) = (tx.clone(), want.clone(), name.clone());
         std::thread::spawn(move || {
             for msg in iter.flatten() {
                 let body = msg.body();
@@ -388,7 +465,7 @@ fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::R
                     changed
                         .get("ManufacturerData")
                         .filter(|_| iface == "org.bluez.Device1")
-                        .and_then(|m| is_answer(m, &want))
+                        .and_then(|m| is_answer(m, &want, name.as_deref().map(str::as_bytes)))
                         .and_then(|exact| Some((OwnedObjectPath::from(msg.header().path()?.to_owned()), exact)))
                 } else if let Ok((path, ifaces)) =
                     body.deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
@@ -396,7 +473,7 @@ fn watch_answers(conn: &Connection, guid_hash: i64) -> Result<std::sync::mpsc::R
                     ifaces
                         .get("org.bluez.Device1")
                         .and_then(|d| d.get("ManufacturerData"))
-                        .and_then(|m| is_answer(m, &want))
+                        .and_then(|m| is_answer(m, &want, name.as_deref().map(str::as_bytes)))
                         .map(|exact| (path, exact))
                 } else {
                     None
@@ -438,7 +515,7 @@ fn talk(conn: &Connection, adapter: &OwnedObjectPath, secrets: &Secrets, timeout
     let ad = Proxy::new(conn, "org.bluez", adapter.as_str(), "org.bluez.Adapter1")?;
     let filter = HashMap::from([("Transport", Value::from("le")), ("DuplicateData", Value::from(true))]);
     ad.call::<_, _, ()>("SetDiscoveryFilter", &(filter,))?;
-    let answers = watch_answers(conn, secrets.guid_hash)?;
+    let answers = watch_answers(conn, secrets.guid_hash, secrets.name.clone())?;
     loop {
         forget_stale(conn, &ad, secrets.guid_hash)?;
         ad.call::<_, _, ()>("StartDiscovery", &())?;

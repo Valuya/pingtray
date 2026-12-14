@@ -34,6 +34,11 @@ pub struct SettingsApp {
     /// The mDNS name avahi announces, read when the window opened.
     announced: Option<String>,
     snapshot: Option<(PathBuf, u32)>,
+    /// Phone hotspot setup: pairing fields, the job running, its outcome.
+    pair_address: String,
+    pair_code: String,
+    hotspot_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    hotspot_message: Option<(bool, String)>,
 }
 
 fn serialize(cfg: &Config) -> String {
@@ -73,6 +78,10 @@ impl SettingsApp {
             networks_now: crate::power::active_networks(),
             announced: crate::mdns::announced(),
             snapshot: std::env::var_os("PINGTRAY_SNAPSHOT").map(|p| (PathBuf::from(p), 0)),
+            pair_address: String::new(),
+            pair_code: String::new(),
+            hotspot_job: None,
+            hotspot_message: None,
         }
     }
 
@@ -194,17 +203,101 @@ impl SettingsApp {
         });
         ui.add_space(14.0);
         ui.heading("Phone hotspot");
-        if crate::hotspot::configured() {
+        self.poll_hotspot_job(ui.ctx());
+        let busy = self.hotspot_job.is_some();
+        if let Some(summary) = crate::hotspot::summary() {
+            ui.label(summary);
             ui.checkbox(&mut self.cfg.hotspot.auto, "Turn on my Samsung phone's hotspot when there is no network");
             ui.weak(
                 "After 20 s without any connection while Wi-Fi is on, the phone's hotspot is switched on over \
                  Bluetooth and joined (Samsung Auto Hotspot, same account). The ping icon's menu can also do it by hand.",
             );
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new("Turn on now")).clicked() {
+                    self.start_hotspot_job(|exe, cfg| {
+                        let out = std::process::Command::new(exe)
+                            .arg("--config")
+                            .arg(cfg)
+                            .args(["hotspot", "--connect", "--notify"])
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        if out.status.success() {
+                            Ok(text)
+                        } else {
+                            Err(err.lines().rfind(|l| l.starts_with("Error")).unwrap_or("failed").to_string())
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.weak("Keys expired or another phone? Set up again:");
         } else {
             ui.weak(
-                "To turn on a Samsung phone's hotspot from here (Auto Hotspot), connect the phone with adb once and \
-                 run `pingtray hotspot setup`.",
+                "Turn on a Samsung phone's hotspot from this computer, the way a Samsung tablet does (Auto Hotspot). \
+                 Setup reads your Samsung account and the phone's keys once, over adb.",
             );
+        }
+        ui.weak(
+            "On the phone: Developer options > Wireless debugging on, same Wi-Fi as this computer. The first time, \
+             tap \"Pair device with pairing code\" and copy the address and code here.",
+        );
+        egui::Grid::new("hotspot").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label("Pairing address");
+            ui.add(egui::TextEdit::singleline(&mut self.pair_address).hint_text("192.168.1.20:37149 (first time only)"));
+            ui.end_row();
+            ui.label("Pairing code");
+            ui.add(egui::TextEdit::singleline(&mut self.pair_code).hint_text("123456").desired_width(80.0));
+            ui.end_row();
+        });
+        if ui.add_enabled(!busy, egui::Button::new("Set up from phone")).clicked() {
+            let (address, code) = (self.pair_address.trim().to_string(), self.pair_code.trim().to_string());
+            self.start_hotspot_job(move |_, _| {
+                if !address.is_empty() {
+                    crate::hotspot::adb_pair(&address, &code).map_err(|e| format!("{e:#}"))?;
+                }
+                crate::hotspot::setup().map_err(|e| format!("{e:#}"))
+            });
+        }
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Talking to the phone…");
+            });
+        } else if let Some((ok, text)) = &self.hotspot_message {
+            let color = if *ok { ui.visuals().text_color() } else { ui.visuals().error_fg_color };
+            ui.colored_label(color, text);
+        }
+    }
+
+    /// Runs a phone exchange off the UI thread (it takes seconds).
+    fn start_hotspot_job(
+        &mut self,
+        job: impl FnOnce(PathBuf, PathBuf) -> Result<String, String> + Send + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = self.path.clone();
+        std::thread::spawn(move || {
+            let result = crate::tray::own_exe().map_err(|e| e.to_string()).and_then(|exe| job(exe, cfg));
+            let _ = tx.send(result);
+        });
+        self.hotspot_job = Some(rx);
+        self.hotspot_message = None;
+    }
+
+    fn poll_hotspot_job(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.hotspot_job else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.hotspot_message = Some(match result {
+                    Ok(text) => (true, text),
+                    Err(text) => (false, text),
+                });
+                self.hotspot_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.hotspot_job = None,
         }
     }
 
