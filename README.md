@@ -265,3 +265,7 @@ ping.
 1. ~~Tray graph and history window.~~
 2. ~~Positions from the phone, map, transport mode.~~
 3. Windows/macOS tray backend (`tray-icon` crate).
+
+## Licence
+
+[MIT](LICENSE)

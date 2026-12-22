@@ -19,7 +19,7 @@ jobs:
           dir="pingtray-${GITHUB_REF_NAME}-linux-x86_64"
           mkdir "$dir"
           strip -o "$dir/pingtray" target/release/pingtray
-          cp -r README.md gnome-extension "$dir"
+          cp -r README.md LICENSE gnome-extension "$dir"
           "$dir/pingtray" --version
           tar czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > SHA256SUMS
