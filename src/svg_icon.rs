@@ -6,6 +6,7 @@ use std::fmt::Write;
 
 use crate::colors;
 use crate::icon::{Column, Current, IconData, Thresholds, ceiling_ms};
+use crate::system::Metric;
 
 const FONT: &str = "Cantarell, Ubuntu, 'DejaVu Sans', sans-serif";
 const WHITE: &str = "#f6f5f4";
@@ -14,11 +15,99 @@ fn hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
+/// What a graph is about, drawn small above its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    /// Radio waves: the connection.
+    Waves,
+    /// A chip with its pins.
+    Chip,
+    /// A memory module.
+    Module,
+    /// A memory module squeezed from both sides.
+    Squeezed,
+    /// Memory to disk and back.
+    Exchange,
+    /// Down and up.
+    Traffic,
+    /// A disk with traffic.
+    DiskTraffic,
+    /// A disk.
+    Disk,
+    /// A gauge.
+    Gauge,
+}
+
+impl Glyph {
+    pub fn of(m: Metric) -> Glyph {
+        match m {
+            Metric::Cpu => Glyph::Chip,
+            Metric::Memory => Glyph::Module,
+            Metric::Zram => Glyph::Squeezed,
+            Metric::Swap => Glyph::Exchange,
+            Metric::Network => Glyph::Traffic,
+            Metric::Disk => Glyph::DiskTraffic,
+            Metric::Space => Glyph::Disk,
+            Metric::Pressure => Glyph::Gauge,
+        }
+    }
+
+    /// Width and drawing, 10 units high; stroked in the current colour.
+    fn drawing(self) -> (f64, &'static str) {
+        const DISK: &str = r#"<path d="M.8,2.4v5.2c0,2.2 8.4,2.2 8.4,0v-5.2M.8,5c0,2.2 8.4,2.2 8.4,0"/><ellipse cx="5" cy="2.4" rx="4.2" ry="1.6"/>"#;
+        const DISK_TRAFFIC: &str = r#"<path d="M.8,2.4v5.2c0,2.2 8.4,2.2 8.4,0v-5.2M.8,5c0,2.2 8.4,2.2 8.4,0"/><ellipse cx="5" cy="2.4" rx="4.2" ry="1.6"/><path d="M13,1v8M11.2,7l1.8,2 1.8,-2M17.6,9v-8M15.8,3l1.8,-2 1.8,2"/>"#;
+        match self {
+            Glyph::Waves => (13.0, r#"<path d="M.8,4.2a8,8 0 0 1 11.4,0M3,6.6a5,5 0 0 1 7,0"/><circle cx="6.5" cy="8.7" r=".7" fill="currentColor"/>"#),
+            Glyph::Chip => (
+                10.0,
+                r#"<rect x="2" y="2" width="6" height="6" rx=".8" fill="currentColor" fill-opacity=".45"/><path d="M3.6,2v-1.6M6.4,2v-1.6M3.6,8v1.6M6.4,8v1.6M2,3.6h-1.6M2,6.4h-1.6M8,3.6h1.6M8,6.4h1.6"/>"#,
+            ),
+            Glyph::Module => (
+                16.0,
+                r#"<rect x=".7" y="1.6" width="14.6" height="5.4" rx=".7"/><path d="M4,3.2v2.2M8,3.2v2.2M12,3.2v2.2" stroke-width="2"/><path d="M2.6,7v2M5.3,7v2M8,7v2M10.7,7v2M13.4,7v2"/>"#,
+            ),
+            Glyph::Squeezed => (
+                16.0,
+                r#"<rect x="5.4" y="1" width="5.2" height="8" rx=".7" fill="currentColor" fill-opacity=".45"/><path d="M.6,5h3.4M2.4,3.2l1.7,1.8 -1.7,1.8M15.4,5h-3.4M13.6,3.2l-1.7,1.8 1.7,1.8"/>"#,
+            ),
+            Glyph::Exchange => (13.0, r#"<path d="M.8,3h11M9.6,.8l2.4,2.2 -2.4,2.2M12.2,7.2h-11M3.4,5l-2.4,2.2 2.4,2.2"/>"#),
+            Glyph::Traffic => (10.0, r#"<path d="M2.8,.8v8.2M.6,6.8l2.2,2.4 2.2,-2.4M7.4,9.2v-8.2M5.2,3.2l2.2,-2.4 2.2,2.4"/>"#),
+            Glyph::DiskTraffic => (20.0, DISK_TRAFFIC),
+            Glyph::Disk => (10.0, DISK),
+            Glyph::Gauge => (13.0, r#"<path d="M1,9a5.5,5.5 0 1 1 11,0M6.5,8.6l2.8,-4"/><circle cx="6.5" cy="8.6" r="1" fill="currentColor"/>"#),
+        }
+    }
+}
+
+/// Width of the left part of every graph icon, in icon heights: the same for
+/// all, so that they line up in the panel.
+const HEAD_W: f64 = 1.5;
+const HEAD_GAP: f64 = 0.2;
+
+/// The left part of every graph icon: what it is, above its number.
+fn head(s: &mut String, glyph: Glyph, glyph_color: &str, label: &str, color: &str, h: f64) {
+    let (w, drawing) = glyph.drawing();
+    let k = h * 0.42 / 10.0;
+    let center = h * HEAD_W / 2.0;
+    let _ = write!(
+        s,
+        r#"<g transform="translate({:.2},{:.2}) scale({k:.4})" color="{glyph_color}" stroke="{glyph_color}" stroke-width="1.35" fill="none" stroke-linecap="round" stroke-linejoin="round">{drawing}</g>"#,
+        center - w * k / 2.0,
+        h * 0.02
+    );
+    let size = if label.chars().count() > 3 { h * 0.52 } else { h * 0.6 };
+    let _ = write!(
+        s,
+        r#"<text x="{center:.2}" y="{:.2}" text-anchor="middle" font-family="{FONT}" font-weight="700" font-size="{size:.2}" fill="{color}">{label}</text>"#,
+        h * 0.96
+    );
+}
+
 /// Current median as a number, then the recent history SmokePing style.
 pub fn ping(data: &IconData, height: f64, th: Thresholds) -> String {
     let h = height;
-    let text_w = h * 1.35;
-    let gap = h * 0.2;
+    let text_w = h * HEAD_W;
+    let gap = h * HEAD_GAP;
     let graph_w = (h * 2.6).max(data.columns.len() as f64 * 1.5);
     let w = text_w + gap + graph_w;
     let mut s = String::new();
@@ -42,13 +131,7 @@ pub fn ping(data: &IconData, height: f64, th: Thresholds) -> String {
             (label, color)
         }
     };
-    let size = if label.chars().count() > 3 { h * 0.55 } else { h * 0.72 };
-    let _ = write!(
-        s,
-        r#"<text x="{:.2}" y="{:.2}" text-anchor="end" font-family="{FONT}" font-weight="700" font-size="{size:.2}" fill="{color}">{label}</text>"#,
-        text_w,
-        h * 0.5 + size * 0.36
-    );
+    head(&mut s, Glyph::Waves, WHITE, &label, &color, h);
 
     // the graph: frame, smoke, median
     let x0 = text_w + gap;
@@ -257,10 +340,10 @@ pub fn battery(percentage: f64, preserve: bool, threshold: u32, charging: bool, 
 
 /// A system metric: its number, then the recent history as smoke in the
 /// metric's own hue. Marks on top where something waited (pressure).
-pub fn metric(label: &str, columns: &[(Column, bool)], ceiling: f64, rgb: [u8; 3], height: f64) -> String {
+pub fn metric(glyph: Glyph, label: &str, columns: &[(Column, bool)], ceiling: f64, rgb: [u8; 3], height: f64) -> String {
     let h = height;
-    let text_w = h * 1.5;
-    let gap = h * 0.2;
+    let text_w = h * HEAD_W;
+    let gap = h * HEAD_GAP;
     let graph_w = (h * 2.6).max(columns.len() as f64 * 1.5);
     let w = text_w + gap + graph_w;
     let color = hex(rgb);
@@ -270,13 +353,7 @@ pub fn metric(label: &str, columns: &[(Column, bool)], ceiling: f64, rgb: [u8; 3
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0}" height="{h:.0}" viewBox="0 0 {w:.2} {h:.2}">"#
     );
     s.push_str(r#"<defs><filter id="soft" x="-5%" y="-20%" width="110%" height="140%"><feGaussianBlur stdDeviation="0.45"/></filter></defs>"#);
-    let size = if label.chars().count() > 3 { h * 0.55 } else { h * 0.68 };
-    let _ = write!(
-        s,
-        r#"<text x="{:.2}" y="{:.2}" text-anchor="end" font-family="{FONT}" font-weight="700" font-size="{size:.2}" fill="{WHITE}">{label}</text>"#,
-        text_w,
-        h * 0.5 + size * 0.36
-    );
+    head(&mut s, glyph, &hex(rgb), label, WHITE, h);
     let x0 = text_w + gap;
     let (top, bottom) = (0.5, h - 0.5);
     let y = |v: f64| bottom - (v / ceiling.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0) * (bottom - top);
@@ -352,10 +429,10 @@ pub fn metric(label: &str, columns: &[(Column, bool)], ceiling: f64, rgb: [u8; 3
 
 /// A number, then a pie of `used_pct` (0..=100): used in the metric's hue,
 /// orange below 10 % left, red below 5 %.
-pub fn pie(label: &str, used_pct: f64, rgb: [u8; 3], height: f64) -> String {
+pub fn pie(glyph: Glyph, label: &str, used_pct: f64, rgb: [u8; 3], height: f64) -> String {
     let h = height;
-    let text_w = h * 1.5;
-    let gap = h * 0.2;
+    let text_w = h * HEAD_W;
+    let gap = h * HEAD_GAP;
     let w = text_w + gap + h;
     let used = (used_pct / 100.0).clamp(0.0, 1.0);
     let color = match 1.0 - used {
@@ -368,13 +445,7 @@ pub fn pie(label: &str, used_pct: f64, rgb: [u8; 3], height: f64) -> String {
         s,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0}" height="{h:.0}" viewBox="0 0 {w:.2} {h:.2}">"#
     );
-    let size = if label.chars().count() > 3 { h * 0.55 } else { h * 0.68 };
-    let _ = write!(
-        s,
-        r#"<text x="{:.2}" y="{:.2}" text-anchor="end" font-family="{FONT}" font-weight="700" font-size="{size:.2}" fill="{WHITE}">{label}</text>"#,
-        text_w,
-        h * 0.5 + size * 0.36
-    );
+    head(&mut s, glyph, &hex(rgb), label, WHITE, h);
     let (cx, cy, r) = (text_w + gap + h / 2.0, h / 2.0, h / 2.0 - 0.75);
     // what is left: a faint disc with a rim, so an almost full pie still reads
     let _ = write!(
@@ -403,13 +474,36 @@ pub fn pie(label: &str, used_pct: f64, rgb: [u8; 3], height: f64) -> String {
 mod tests {
     use super::*;
 
+    /// PINGTRAY_ICONS=dir cargo test icon_samples: every icon as a file, to look at.
+    #[test]
+    fn icon_samples() {
+        let cols: Vec<(Column, bool)> =
+            (0..20).map(|i| (Column::from_samples(&[Some(20.0 + i as f64), Some(30.0 + (i * 13 % 30) as f64)]), i == 12)).collect();
+        let dir = std::env::var_os("PINGTRAY_ICONS").map(std::path::PathBuf::from);
+        let mut icons = vec![("ping", ping(
+            &IconData { current: Current::Ms(28.0), columns: cols.iter().map(|c| c.0.clone()).collect() },
+            20.0,
+            Thresholds { warn_ms: 60.0, bad_ms: 200.0 },
+        ))];
+        for (m, label) in Metric::ALL.into_iter().zip(["100%", "61G", "7.5G", "0.2G", "120k", "1.2M", "94G", "3%"]) {
+            let g = Glyph::of(m);
+            icons.push((m.key(), if m == Metric::Space { pie(g, label, 88.0, m.rgb(), 20.0) } else { metric(g, label, &cols, 100.0, m.rgb(), 20.0) }));
+        }
+        for (name, svg) in icons {
+            assert!(svg.contains("<g transform") && svg.ends_with("</svg>"), "{name}");
+            if let Some(d) = &dir {
+                std::fs::write(d.join(format!("{name}.svg")), svg).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn pie_slices() {
-        let half = pie("94G", 50.0, [0xf6, 0xd3, 0x2d], 22.0);
+        let half = pie(Glyph::Disk, "94G", 50.0, [0xf6, 0xd3, 0x2d], 22.0);
         assert!(half.contains(" A") && half.contains("#f6d32d"));
-        assert!(pie("9G", 92.0, [0, 0, 0], 22.0).contains("#ff7800"));
-        assert!(pie("1G", 99.9995, [0, 0, 0], 22.0).matches("<circle").count() == 2);
-        assert!(!pie("900G", 0.0, [0, 0, 0], 22.0).contains("<path"));
+        assert!(pie(Glyph::Disk, "9G", 92.0, [0, 0, 0], 22.0).contains("#ff7800"));
+        assert!(pie(Glyph::Disk, "1G", 99.9995, [0, 0, 0], 22.0).matches("<circle").count() == 2);
+        assert!(!pie(Glyph::Disk, "900G", 0.0, [0, 0, 0], 22.0).contains(" Z\""));
     }
 
     #[test]
@@ -421,7 +515,7 @@ mod tests {
         let b = battery(62.0, true, 80, true, true, 20.0);
         assert!(b.contains("<path") && b.contains("<polygon"));
         let cols = vec![(Column::from_samples(&[Some(20.0), Some(40.0)]), false); 20];
-        let m = metric("23%", &cols, 100.0, [0xc0, 0x61, 0xcb], 20.0);
+        let m = metric(Glyph::Chip, "23%", &cols, 100.0, [0xc0, 0x61, 0xcb], 20.0);
         assert!(m.starts_with("<svg") && m.contains(">23%<") && m.contains("#c061cb"));
     }
 }

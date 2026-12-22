@@ -1,0 +1,7 @@
+{
+    "uuid": "pingtray-tooltips@valuya.be",
+    "name": "pingtray tooltips",
+    "description": "Shows the tooltips of pingtray's tray icons, which the AppIndicator extension leaves out.",
+    "url": "https://github.com/Valuya/pingtray",
+    "shell-version": ["49", "50", "51"]
+}

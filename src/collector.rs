@@ -129,12 +129,10 @@ impl Live {
             .collect();
         lines.push(String::new());
         lines.push(format!(
-            "{}Number: median ms right now. Graph: last {} min, one column per {} s, top = {} ms,\n\
-             grey = spread, tick = median, tick colour = loss \
-             (green 0, cyan/blue a little, purple, orange, red heavy).",
+            "{}The number is the median reply time now. The graph covers {} min, top = {} ms:\n\
+             the line is the median, coloured by loss; the grey around it is the spread.",
             if which.is_none() { "All targets pooled (▸). " } else { "" },
             (self.columns as f64 * cfg.icon_column_secs / 60.0).round(),
-            cfg.icon_column_secs,
             icon::ceiling_ms(&self.icon_data(crate::pinger::now_ms(), which).columns)
         ));
         lines.join("\n")
@@ -349,10 +347,11 @@ async fn start_system(cfg: &Config, config_path: &std::path::Path) {
             for (handle, sink, base, shown) in &mut icons {
                 let metric: Metric = base.metric;
                 let cols = history.columns(metric, now, columns, column_ms);
+                let glyph = crate::svg_icon::Glyph::of(metric);
                 let svg = if metric == Metric::Space {
-                    crate::svg_icon::pie(&reading.label(metric), reading.value(metric), metric.rgb(), height)
+                    crate::svg_icon::pie(glyph, &reading.label(metric), reading.value(metric), metric.rgb(), height)
                 } else {
-                    crate::svg_icon::metric(&reading.label(metric), &cols, history.ceiling(metric, &cols), metric.rgb(), height)
+                    crate::svg_icon::metric(glyph, &reading.label(metric), &cols, history.ceiling(metric, &cols), metric.rgb(), height)
                 };
                 let icon_file = sink.write_svg(&svg).ok();
                 let status = reading.status(metric);

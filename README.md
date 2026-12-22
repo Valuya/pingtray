@@ -82,12 +82,29 @@ disk swap.
 Read every second from `/proc`; the icons change at most every 5 s and only
 when the image or the menu text did, each through two alternating files.
 
-Left click on an icon opens the system window: the same metrics over 10
+Above each number, a small symbol says what it is: waves for the connection, a
+chip for the CPU, a memory module, a disk...
+
+Double click on an icon opens the window on its page: the same metric over 10
 minutes to 7 days, with more curves (CPU by user, system, iowait and
 pressure, or one line per core; memory taken, available, cache and swap).
 The collector keeps a sample every 5 s for a week. The menu also opens the
 system monitor (Resources, GNOME System Monitor or Mission Center, whichever
-is installed). `pingtray system --metric memory` opens the window directly.
+is installed). `pingtray view --page memory` opens the window directly.
+
+There is one window for everything. Its tabs switch between the connection and
+each metric; the overview shows all the graphs side by side.
+
+### Tooltips on GNOME
+
+GNOME's AppIndicator extension does not show the tooltips of tray icons. The
+small extension in `gnome-extension/` does, for pingtray's icons:
+
+```sh
+cp -r gnome-extension/pingtray-tooltips@valuya.be ~/.local/share/gnome-shell/extensions/
+# log out and in, then
+gnome-extensions enable pingtray-tooltips@valuya.be
+```
 
 ## Memory alarm (Linux)
 
@@ -145,6 +162,9 @@ Settings → Power. The battery icon's menu picks the mode:
 It uses UPower's charge threshold, the same switch as GNOME's settings.
 
 ## Phone positions
+
+The connection page says where positions come from now and how old the latest
+is ("pingtray Android: 10 s ago"); hover it for every source.
 
 **Recommended: the phone's GPS as an NMEA stream on the local network**,
 with [gpsdRelay](https://f-droid.org/packages/io.github.project_kaat.gpsdrelay/)

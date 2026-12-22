@@ -56,6 +56,14 @@ pub const P90: usize = 18;
 pub const MAX: usize = 20;
 
 /// Aggregate of the samples falling in one time bucket.
+/// Where positions come from, and when the latest was measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PositionSource {
+    pub source: String,
+    pub last_ms: i64,
+    pub acc_m: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Bucket {
     pub ts_ms: i64,
@@ -335,6 +343,22 @@ impl Store {
     }
 
     /// Time of the latest position from any source but `source`.
+    /// Each position source heard of since `from_ms`, with its latest position:
+    /// newest first. The computer's own rough position counts as a source.
+    ///
+    /// Plan: `SEARCH location USING PRIMARY KEY (ts_ms>?)` with a
+    /// temp b-tree for the grouping: it reads the period only, never the
+    /// whole history.
+    pub fn position_sources(&self, from_ms: i64) -> Result<Vec<PositionSource>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT source, MAX(ts_ms) AS last_ms, acc_m FROM location WHERE ts_ms >= ?1 GROUP BY source
+             UNION ALL SELECT 'geoclue-rough', ts_ms, acc_m FROM rough_position WHERE ts_ms >= ?1
+             ORDER BY last_ms DESC",
+        )?;
+        let rows = stmt.query_map([from_ms], |r| Ok(PositionSource { source: r.get(0)?, last_ms: r.get(1)?, acc_m: r.get(2)? }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn last_fix_ms_except(&self, source: &str) -> Result<Option<i64>> {
         Ok(self
             .conn

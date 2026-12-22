@@ -18,7 +18,8 @@ pub struct TrayState {
     pub pixmap: (usize, usize, Vec<u8>),
     pub tooltip: String,
     pub config_path: PathBuf,
-    /// Status lines at the top of the menu: GNOME shows no tooltips.
+    /// Status lines at the top of the menu: plain GNOME shows no tooltips
+    /// (the extension in gnome-extension/ does).
     pub status: Vec<String>,
     /// Target names, for the "Tray graph" menu.
     pub choices: Vec<String>,
@@ -55,7 +56,7 @@ fn save_selection(choices: &[String], value: usize) {
 
 /// Opens the big graph window in a separate process, so the tray stays light.
 pub fn open_viewer(config_path: &std::path::Path) {
-    spawn_self(config_path, &["view"]);
+    spawn_self(config_path, &["view", "--page", "connection"]);
 }
 
 pub fn open_settings(config_path: &std::path::Path) {
@@ -67,7 +68,7 @@ pub fn open_note(config_path: &std::path::Path) {
 }
 
 pub fn open_system_view(config_path: &std::path::Path, metric: &str) {
-    spawn_self(config_path, &["system", "--metric", metric]);
+    spawn_self(config_path, &["view", "--page", metric]);
 }
 
 pub fn open_settings_tab(config_path: &std::path::Path, tab: &str) {
@@ -170,7 +171,7 @@ mod sni {
         }
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip {
-                title: "pingtray".into(),
+                title: "Connection".into(),
                 description: self.0.tooltip.clone(),
                 ..Default::default()
             }
@@ -331,6 +332,9 @@ mod power_sni {
         }
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip { title: "Battery charging".into(), description: self.0.status.join("\n"), ..Default::default() }
+        }
+        fn activate(&mut self, _x: i32, _y: i32) {
+            open_power_settings(&self.0.config_path);
         }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::{RadioGroup, RadioItem, StandardItem};

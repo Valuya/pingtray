@@ -17,7 +17,7 @@ use crate::icon::percentile;
 use crate::icon::Thresholds;
 use crate::location::Fix;
 use crate::map::{ColorBy, MapInput, MapView};
-use crate::store::{Bucket, MAX, MEDIAN, MIN, Note, P10, P90, Store, TargetRow};
+use crate::store::{Bucket, MAX, MEDIAN, MIN, Note, P10, P90, PositionSource, Store, TargetRow};
 use crate::transport::{self, Segment};
 
 const SPANS: &[(&str, f64)] = &[
@@ -37,6 +37,8 @@ const STEPS: &[f64] = &[
 const MAX_POINTS: f64 = 500.0;
 /// Pings per point at least, so that the smoke means something.
 const MIN_PINGS_PER_POINT: f64 = 5.0;
+/// How far back a position source still counts.
+const SOURCES_MS: i64 = 7 * 86_400_000;
 const MIN_SPAN: f64 = 30.0;
 const MAX_SPAN: f64 = 400.0 * 86_400.0;
 
@@ -120,6 +122,8 @@ struct Answer {
     /// HTTP series: median phases per bucket.
     phases: HashMap<i64, Vec<(i64, [f64; 4])>>,
     notes: Vec<Note>,
+    /// Where positions come from lately, newest first.
+    sources: Vec<PositionSource>,
 }
 
 enum Msg {
@@ -160,8 +164,6 @@ pub struct ViewerApp {
     sent_at: Instant,
     req_tx: mpsc::Sender<Query>,
     ans_rx: mpsc::Receiver<Msg>,
-    /// Debug aid: save a screenshot of the window to this path, then quit.
-    snapshot: Option<(PathBuf, u32)>,
     saved_prefs: Prefs,
 }
 
@@ -233,7 +235,8 @@ fn spawn_worker(db: PathBuf, max_gap_ms: i64, ctx: egui::Context) -> (mpsc::Send
                 .collect();
             // notes from a while before, so the tooltip can say what applied
             let notes = store.notes(q.from_ms - 4 * 3_600_000, q.to_ms).unwrap_or_default();
-            if ans_tx.send(Msg::Data(Answer { query: q, data, fixes, phases, notes })).is_err() {
+            let sources = store.position_sources(now_ms() - SOURCES_MS).unwrap_or_default();
+            if ans_tx.send(Msg::Data(Answer { query: q, data, fixes, phases, notes, sources })).is_err() {
                 return;
             }
             ctx.request_repaint();
@@ -243,7 +246,7 @@ fn spawn_worker(db: PathBuf, max_gap_ms: i64, ctx: egui::Context) -> (mpsc::Send
 }
 
 impl ViewerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, config_path: PathBuf, db: PathBuf) -> anyhow::Result<Self> {
+    pub fn new(ctx: &egui::Context, cfg: Config, config_path: PathBuf, db: PathBuf) -> anyhow::Result<Self> {
         let store = Store::open(&db)?;
         // Configured targets first, in config order; former targets after, hidden.
         let all_rows = store.targets()?;
@@ -268,7 +271,7 @@ impl ViewerApp {
         let has_fixes = store.has_fixes()?;
         let prefs = load_prefs();
         let max_gap_ms = cfg.location.max_gap_ms();
-        let (req_tx, ans_rx) = spawn_worker(db, max_gap_ms, cc.egui_ctx.clone());
+        let (req_tx, ans_rx) = spawn_worker(db, max_gap_ms, ctx.clone());
         let now = now_ms() as f64 / 1000.0;
         Ok(ViewerApp {
             interval_secs: cfg.interval_secs,
@@ -290,7 +293,7 @@ impl ViewerApp {
             segments: Vec::new(),
             has_fixes,
             // no positions yet: no map, until asked for
-            map: (prefs.map && has_fixes).then(|| MapView::new(&cc.egui_ctx, prefs.color_by)),
+            map: (prefs.map && has_fixes).then(|| MapView::new(ctx, prefs.color_by)),
             saved_prefs: prefs.clone(),
             hover_x: None,
             highlight: None,
@@ -299,7 +302,6 @@ impl ViewerApp {
             sent_at: Instant::now(),
             req_tx,
             ans_rx,
-            snapshot: std::env::var_os("PINGTRAY_SNAPSHOT").map(|p| (PathBuf::from(p), 0)),
         })
     }
 
@@ -1145,9 +1147,8 @@ fn fmt_ms(ms: f64) -> String {
     }
 }
 
-impl eframe::App for ViewerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.snapshot_step(ui);
+impl ViewerApp {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         self.save_prefs_if_changed();
         while let Ok(msg) = self.ans_rx.try_recv() {
             match msg {
@@ -1179,6 +1180,10 @@ impl eframe::App for ViewerApp {
                     fmt_time(self.view.1, 1.0),
                     fmt_duration(bucket)
                 ));
+                if self.map.is_none() {
+                    ui.separator();
+                    self.position_source(ui);
+                }
                 ui.separator();
                 let single = self.split || self.targets.iter().filter(|t| t.shown).count() == 1;
                 ui.weak(if self.loss_colours && single { "median colour = loss:" } else { "loss marks:" });
@@ -1262,6 +1267,11 @@ fn fmt_time(t: f64, resolution_s: f64) -> String {
     }
 }
 
+/// "10 s ago", "3 min ago"...
+fn fmt_ago(ms: i64) -> String {
+    format!("{} ago", fmt_duration((ms.max(0) / 1000) as f64))
+}
+
 fn fmt_duration(s: f64) -> String {
     match s {
         s if s < 60.0 => format!("{s:.0} s"),
@@ -1269,23 +1279,6 @@ fn fmt_duration(s: f64) -> String {
         s if s < 86_400.0 => format!("{:.0} h", s / 3600.0),
         s => format!("{:.0} d", s / 86_400.0),
     }
-}
-
-pub fn run(cfg: Config, config_path: PathBuf) -> anyhow::Result<()> {
-    let db = crate::config::db_path();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("pingtray")
-            .with_app_id("pingtray")
-            .with_inner_size([1100.0, 650.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "pingtray",
-        options,
-        Box::new(move |cc| Ok(Box::new(ViewerApp::new(cc, cfg, config_path, db)?))),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 impl ViewerApp {
@@ -1310,9 +1303,9 @@ impl ViewerApp {
         }
     }
 
-    fn snapshot_step(&mut self, ui: &egui::Ui) {
-        let loaded = self.loaded.is_some();
-        snapshot_step(ui, &mut self.snapshot, loaded);
+    /// Whether there is something to draw.
+    pub fn ready(&self) -> bool {
+        self.loaded.is_some()
     }
 }
 
@@ -1381,6 +1374,35 @@ impl ViewerApp {
         by_key.or_else(|| self.targets.iter().find(|t| t.shown).map(|t| t.row.id))
     }
 
+    /// Where positions come from now and how old the latest is; every source
+    /// of the last days on hover.
+    fn position_source(&self, ui: &mut egui::Ui) {
+        let sources = self.loaded.as_ref().map_or(&[][..], |a| &a.sources);
+        let now = now_ms();
+        let line = |s: &PositionSource| {
+            let acc = match s.acc_m {
+                Some(m) if m >= 1000.0 => format!(" (±{:.0} km)", m / 1000.0),
+                Some(m) => format!(" (±{m:.0} m)"),
+                None => String::new(),
+            };
+            format!("{}: {}{acc}", crate::location::source_label(&s.source), fmt_ago(now - s.last_ms))
+        };
+        let Some(latest) = sources.first() else {
+            ui.weak("Position: none received in the last 7 days");
+            return;
+        };
+        // silent for longer than pings can be placed: say so
+        let text = RichText::new(format!("📍 {}", line(latest)));
+        let text = if now - latest.last_ms > self.max_gap_ms { text.color(rgb(colors::POOR)) } else { text };
+        ui.label(text).on_hover_ui(|ui| {
+            ui.strong("Last position of each source");
+            for s in sources {
+                let at = Local.timestamp_millis_opt(s.last_ms).single().map(|t| t.format("%a %d/%m %H:%M:%S").to_string()).unwrap_or_default();
+                ui.label(format!("{}, {at}", line(s)));
+            }
+        });
+    }
+
     fn map_panel(&mut self, ui: &mut egui::Ui) {
         let Some(mut map) = self.map.take() else { return };
         let empty = Vec::new();
@@ -1397,6 +1419,7 @@ impl ViewerApp {
             reference_id: self.reference_id(),
             thresholds: self.thresholds,
         };
+        self.position_source(ui);
         let (clicked, setup) = map.ui(ui, &input);
         if setup {
             crate::tray::open_settings_tab(&self.config_path, "positions");

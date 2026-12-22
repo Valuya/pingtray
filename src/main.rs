@@ -25,6 +25,7 @@ mod system_view;
 mod transport;
 mod tray;
 mod viewer;
+mod window;
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -49,15 +50,19 @@ enum Command {
     Run,
     /// Ping and record without any icon (servers, unsupported desktops).
     Collect,
-    /// Open the graph window.
-    View,
+    /// Open the graph window: one page per graph, and an overview of them all.
+    View {
+        /// Page to show: overview, connection, cpu, memory, zram, swap, network, disk, space or pressure.
+        #[arg(long)]
+        page: Option<String>,
+    },
     /// Add a note for now ("crowded train"); without text, open the note window.
     Note {
         text: Vec<String>,
     },
-    /// Open the system window (CPU, memory... over time).
+    /// Same as `view --page <metric>`.
     System {
-        /// Metric to show first: cpu, memory, swap, network, disk or pressure.
+        /// Metric to show: cpu, memory, zram, swap, network, disk, space or pressure.
         #[arg(long)]
         metric: Option<String>,
     },
@@ -190,7 +195,15 @@ fn main() -> Result<()> {
     let config_path = cli.config.unwrap_or_else(config::default_config_path);
     let cfg = config::Config::load(&config_path)?;
 
-    match cli.command.unwrap_or(Command::Run) {
+    let command = cli.command.unwrap_or(Command::Run);
+    let page = match &command {
+        Command::View { page: Some(p) } | Command::System { metric: Some(p) } => {
+            window::Page::from_key(p).with_context(|| format!("unknown page {p}"))?
+        }
+        Command::System { metric: None } => window::Page::Overview,
+        _ => window::Page::Connection,
+    };
+    match command {
         cmd @ (Command::Run | Command::Collect) => {
             let Some(_lock) = single_instance("collector.lock")? else {
                 tracing::info!("pingtray is already running");
@@ -202,7 +215,7 @@ fn main() -> Result<()> {
                 .build()?
                 .block_on(collector::run(cfg, config_path, with_tray))
         }
-        Command::View => {
+        Command::View { .. } | Command::System { .. } => {
             // a snapshot (debug aid) may run next to an open window
             let lock = if std::env::var_os("PINGTRAY_SNAPSHOT").is_some() {
                 Some(None)
@@ -213,7 +226,7 @@ fn main() -> Result<()> {
                 tracing::info!("viewer already open");
                 return Ok(());
             };
-            viewer::run(cfg, config_path)
+            window::run(cfg, config_path, page)
         }
         Command::Autostart { remove } => autostart(remove, &config_path),
         Command::Dyndns => {
@@ -260,14 +273,6 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Note { text } => notes::run(&text),
-        Command::System { metric } => {
-            let lock = if std::env::var_os("PINGTRAY_SNAPSHOT").is_some() { Some(None) } else { take_over("system.lock")?.map(Some) };
-            let Some(_lock) = lock else {
-                tracing::info!("system window already open");
-                return Ok(());
-            };
-            system_view::run(metric.as_deref())
-        }
         Command::Settings { tab } => {
             let Some(_lock) = take_over("settings.lock")? else {
                 tracing::info!("settings already open");

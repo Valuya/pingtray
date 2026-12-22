@@ -50,7 +50,7 @@ impl Metric {
             Metric::Zram => "Compressed RAM",
             Metric::Swap => "Swap",
             Metric::Network => "Network",
-            Metric::Disk => "Disk",
+            Metric::Disk => "Disk activity",
             Metric::Space => "Disk space",
             Metric::Pressure => "Pressure",
         }
@@ -457,7 +457,7 @@ impl Reading {
                 vec![format!("Read {}/s, write {}/s", bytes_short(self.disk_read), bytes_short(self.disk_write)), pressure("I/O", self.psi_io)]
             }
             Metric::Space => vec![format!(
-                "Disk: {:.0} G left of {:.0} G ({:.0} % used)",
+                "System disk: {:.0} G left of {:.0} G ({:.0} % used)",
                 self.fs_avail / 1024f64.powi(3),
                 (self.fs_used + self.fs_avail) / 1024f64.powi(3),
                 self.value(m)

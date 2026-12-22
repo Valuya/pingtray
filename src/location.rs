@@ -390,6 +390,27 @@ pub fn spawn_server(listen: SocketAddr, token: Option<String>, db: PathBuf) -> R
     Ok(())
 }
 
+/// Which app posted positions in OwnTracks' format: pingtray for Android uses
+/// it too, with its HTTP library's plain user agent, where OwnTracks names itself.
+fn phone_app(user_agent: &str) -> &'static str {
+    let agent = user_agent.to_ascii_lowercase();
+    if agent.starts_with("okhttp/") || agent.starts_with("pingtray") { "pingtray-android" } else { "owntracks" }
+}
+
+/// A position source as people know it.
+pub fn source_label(source: &str) -> String {
+    match source {
+        "pingtray-android" => "pingtray Android".into(),
+        "owntracks" => "OwnTracks (phone)".into(),
+        "geoclue" => "this computer (GeoClue)".into(),
+        "geoclue-rough" => "this computer, rough (GeoClue)".into(),
+        "nmea" => "phone GPS (NMEA)".into(),
+        "phone-adb" => "phone over adb".into(),
+        "http" => "HTTP".into(),
+        s => s.strip_prefix("file:").map_or_else(|| s.to_string(), |p| format!("file {}", p.rsplit('/').next().unwrap_or(p))),
+    }
+}
+
 fn handle(req: &mut tiny_http::Request, token: Option<&str>, store: &mut Store) -> (u16, String) {
     let mut params = query_params(req.url());
     if let Some(expected) = token {
@@ -402,6 +423,7 @@ fn handle(req: &mut tiny_http::Request, token: Option<&str>, store: &mut Store) 
             return (401, r#"{"error":"unauthorized"}"#.into());
         }
     }
+    let agent = req.headers().iter().find(|h| h.field.equiv("User-Agent")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
     let mut body = Vec::new();
     if req.as_reader().take(1 << 20).read_to_end(&mut body).is_err() {
         return (400, r#"{"error":"unreadable body"}"#.into());
@@ -409,7 +431,7 @@ fn handle(req: &mut tiny_http::Request, token: Option<&str>, store: &mut Store) 
     let trimmed = String::from_utf8_lossy(&body).trim().to_string();
     let (fixes, source) = if trimmed.starts_with('{') || trimmed.starts_with('[') {
         match parse_owntracks(trimmed.as_bytes()) {
-            Ok(f) => (f, "owntracks"),
+            Ok(f) => (f, phone_app(&agent)),
             Err(e) => return (400, format!(r#"{{"error":"{e}"}}"#)),
         }
     } else {
@@ -486,6 +508,14 @@ pub fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_apps_told_apart() {
+        assert_eq!(phone_app("okhttp/4.12.0"), "pingtray-android");
+        assert_eq!(phone_app("Owntracks-Android/gms/420503000"), "owntracks");
+        assert_eq!(phone_app(""), "owntracks");
+        assert_eq!(source_label("file:/a/b.gpx"), "file b.gpx");
+    }
 
     #[test]
     fn owntracks_message() {
