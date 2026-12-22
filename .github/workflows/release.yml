@@ -1,0 +1,28 @@
+# A tag v1.2.3 builds the Linux binary and puts it in a draft release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  linux:
+    # the oldest Ubuntu available: the binary then runs on newer systems too
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          dir="pingtray-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir "$dir"
+          strip -o "$dir/pingtray" target/release/pingtray
+          cp -r README.md gnome-extension "$dir"
+          "$dir/pingtray" --version
+          tar czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz" > SHA256SUMS
+      - name: Draft release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "$GITHUB_REF_NAME" --draft --generate-notes --title "pingtray $GITHUB_REF_NAME" *.tar.gz SHA256SUMS

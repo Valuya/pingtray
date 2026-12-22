@@ -8,7 +8,7 @@ history (minutes to months, zoomable and scrollable) one click away.
   red `--` when nothing comes back), then a SmokePing-style mini graph of the
   last 5 minutes, one column per 15 s, all targets pooled. The tooltip lists
   each target and gives the scale.
-- Click the icon (or *Show graph* in its menu) for the graph window, drawn
+- Double click the icon (or *Show graph* in its menu) for the graph window, drawn
   like SmokePing: one chart per target, grey smoke for the spread of the
   pings (min-max, 10-90 %, 25-75 %), the median as a line coloured by loss,
   red shading where everything was lost.
@@ -21,8 +21,17 @@ history (minutes to months, zoomable and scrollable) one click away.
 
 ## Install
 
+Download the Linux binary (x86-64) from the
+[latest release](https://github.com/Valuya/pingtray/releases/latest) and put
+`pingtray` somewhere in your `PATH`, such as `~/.local/bin`. Or build it:
+
 ```bash
 cargo install --path .
+```
+
+Then:
+
+```bash
 pingtray autostart     # start with the desktop session
 pingtray &             # or start it now
 ```
