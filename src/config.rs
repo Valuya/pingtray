@@ -162,6 +162,11 @@ pub fn db_path() -> PathBuf {
     std::env::var_os("PINGTRAY_DB").map(PathBuf::from).unwrap_or_else(|| data_dir().join("pingtray.sqlite"))
 }
 
+/// This computer's certificate and its key.
+pub fn identity_path(db: &Path) -> PathBuf {
+    db.with_file_name("identity.pem")
+}
+
 /// Per-session scratch space (icons); falls back to the data dir.
 pub fn runtime_dir() -> PathBuf {
     dirs().runtime_dir().map(Path::to_path_buf).unwrap_or_else(data_dir)
@@ -174,6 +179,8 @@ pub struct LocationConfig {
     pub listen: Option<String>,
     /// Shared secret: `?token=…` or HTTP Basic password. Required unless loopback.
     pub token: Option<String>,
+    /// Also take positions that are not encrypted (OwnTracks, GPSLogger).
+    pub plain_http: bool,
     /// Folder scanned every minute for GPX / CSV / OwnTracks files.
     pub watch_dir: Option<PathBuf>,
     /// A ping farther than this from any position gets none.
@@ -206,7 +213,7 @@ impl Default for NmeaConfig {
 
 impl Default for LocationConfig {
     fn default() -> Self {
-        LocationConfig { listen: None, token: None, watch_dir: None, max_gap_secs: 600.0, geoclue: true, adb: false, nmea: NmeaConfig::default() }
+        LocationConfig { listen: None, token: None, plain_http: true, watch_dir: None, max_gap_secs: 600.0, geoclue: true, adb: false, nmea: NmeaConfig::default() }
     }
 }
 

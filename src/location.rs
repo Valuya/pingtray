@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::config;
+use crate::secure::{self, Identity};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -368,27 +370,57 @@ mod base64_lite {
 /// HTTP endpoint for phone apps. Any path works; the format is guessed:
 /// a JSON body is OwnTracks, otherwise query/form parameters (GPSLogger).
 /// Authentication: `?token=…`, or HTTP Basic with the token as password.
-pub fn spawn_server(listen: SocketAddr, token: Option<String>, db: PathBuf) -> Result<()> {
+///
+/// The same port takes TLS (pingtray for Android, see [`crate::secure`]) and
+/// plain HTTP; with `plain` false, the latter is refused.
+pub fn spawn_server(listen: SocketAddr, token: Option<String>, plain: bool, db: PathBuf) -> Result<()> {
     if token.is_none() && !listen.ip().is_loopback() {
         anyhow::bail!("[location] listen on {listen} needs a token");
     }
-    let server = tiny_http::Server::http(listen).map_err(|e| anyhow::anyhow!("listening on {listen}: {e}"))?;
-    tracing::info!("location endpoint on http://{listen}/");
+    let identity = match Identity::load_or_create(&config::identity_path(&db)) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            tracing::error!("positions cannot be encrypted: {e:#}");
+            None
+        }
+    };
+    let endpoint = |encrypted: bool| Endpoint {
+        token: token.clone(),
+        accepts_positions: encrypted || plain,
+    };
+    let behind_tls = spawn_endpoint(endpoint(true), db.clone())?;
+    let in_the_clear = spawn_endpoint(endpoint(false), db)?;
+    secure::spawn_front(listen, identity.as_ref(), behind_tls, in_the_clear)?;
+    tracing::info!("location endpoint on {listen}{}", if plain { ", encrypted or not" } else { ", encrypted only" });
+    Ok(())
+}
+
+/// What a request is checked against.
+struct Endpoint {
+    token: Option<String>,
+    accepts_positions: bool,
+}
+
+/// Serves on a loopback port of its own, behind [`secure::spawn_front`].
+fn spawn_endpoint(endpoint: Endpoint, db: PathBuf) -> Result<SocketAddr> {
+    let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!("location endpoint: {e}"))?;
+    let addr = server.server_addr().to_ip().context("no loopback address")?;
     std::thread::spawn(move || {
         let mut store = match Store::open(&db) {
             Ok(s) => s,
             Err(e) => return tracing::error!("location endpoint: {e}"),
         };
         for mut req in server.incoming_requests() {
-            let (status, body) = handle(&mut req, token.as_deref(), &mut store);
+            let (status, body) = handle(&mut req, &endpoint, &mut store);
             let resp = tiny_http::Response::from_string(body).with_status_code(status).with_header(
                 "Content-Type: application/json".parse::<tiny_http::Header>().expect("static header"),
             );
             let _ = req.respond(resp);
         }
     });
-    Ok(())
+    Ok(addr)
 }
+
 
 /// Which app posted positions in OwnTracks' format: pingtray for Android uses
 /// it too, with its HTTP library's plain user agent, where OwnTracks names itself.
@@ -411,9 +443,12 @@ pub fn source_label(source: &str) -> String {
     }
 }
 
-fn handle(req: &mut tiny_http::Request, token: Option<&str>, store: &mut Store) -> (u16, String) {
+fn handle(req: &mut tiny_http::Request, endpoint: &Endpoint, store: &mut Store) -> (u16, String) {
     let mut params = query_params(req.url());
-    if let Some(expected) = token {
+    if !endpoint.accepts_positions {
+        return (403, r#"{"error":"encrypted connections only"}"#.into());
+    }
+    if let Some(expected) = endpoint.token.as_deref() {
         let basic = req
             .headers()
             .iter()
@@ -583,7 +618,7 @@ mod endpoint_tests {
         let _ = std::fs::remove_file(&db);
         Store::open(&db).unwrap();
         let addr: SocketAddr = "127.0.0.1:38765".parse().unwrap();
-        spawn_server(addr, Some("s3cret".into()), db.clone()).unwrap();
+        spawn_server(addr, Some("s3cret".into()), true, db.clone()).unwrap();
         let base = format!("http://{addr}");
 
         let denied = ureq::post(&format!("{base}/pub")).send("{}").map(|r| r.status().as_u16());
@@ -605,5 +640,57 @@ mod endpoint_tests {
         assert_eq!(fixes.len(), 2);
         assert_eq!(fixes[1].speed_ms, Some(3.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One plain GET; the status and the body.
+    fn get(addr: SocketAddr, path: &str) -> (u16, String) {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_string())
+    }
+
+    #[test]
+    fn takes_encrypted_positions_only() {
+        let dir = std::env::temp_dir().join(format!("pingtray-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.sqlite");
+        let _ = std::fs::remove_file(&db);
+        Store::open(&db).unwrap();
+        let addr: SocketAddr = "127.0.0.1:38766".parse().unwrap();
+        spawn_server(addr, Some("s3cret".into()), false, db.clone()).unwrap();
+
+        // in the clear: no positions, even with the token
+        assert_eq!(get(addr, "/log?token=s3cret&lat=50.57&lon=4.70&time=2026-10-12T08%3A01%3A00Z").0, 403);
+
+        // over TLS, trusting that certificate and no other
+        let pem = std::fs::read(dir.join("identity.pem")).unwrap();
+        let sent = tls_get(addr, &pem, "/log?token=s3cret&lat=50.57&lon=4.70&time=2026-10-12T08%3A01%3A00Z");
+        assert!(sent.starts_with("HTTP/1.1 200"), "{sent}");
+        assert_eq!(Store::open(&db).unwrap().fixes(0, i64::MAX).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A GET over TLS, accepting only the certificate in `pem`.
+    fn tls_get(addr: SocketAddr, pem: &[u8], path: &str) -> String {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        use std::io::Write;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(pem).unwrap()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // the certificate is made out to "pingtray", whatever the address
+        let connection = rustls::ClientConnection::new(config.into(), "pingtray".try_into().unwrap()).unwrap();
+        let mut tls = rustls::StreamOwned::new(connection, std::net::TcpStream::connect(addr).unwrap());
+        write!(tls, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut text = String::new();
+        tls.read_to_string(&mut text).unwrap();
+        text
     }
 }

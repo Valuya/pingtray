@@ -1,7 +1,6 @@
 //! Settings window. It edits the config file, which the running pingtray
 //! watches: saving applies the changes (pingtray restarts itself).
 
-use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -29,6 +28,8 @@ pub struct SettingsApp {
     saved: String,
     message: Option<(bool, String)>,
     lan_ip: Option<std::net::IpAddr>,
+    /// This computer's certificate, for the QR code; or why there is none.
+    fingerprint: Result<String, String>,
     /// Networks connected when the window opened (asking NetworkManager every frame is slow).
     networks_now: Vec<String>,
     /// The mDNS name avahi announces, read when the window opened.
@@ -45,12 +46,12 @@ fn serialize(cfg: &Config) -> String {
     toml::to_string(cfg).unwrap_or_default()
 }
 
-/// 128 random bits as hex, without pulling in a crate.
+/// 128 random bits as hex.
 fn new_token() -> String {
-    let a = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-    format!("{a:016x}{:016x}", h.finish())
+    use ring::rand::SecureRandom;
+    let mut bits = [0u8; 16];
+    ring::rand::SystemRandom::new().fill(&mut bits).expect("the system gives random bits");
+    crate::secure::hex(&bits)
 }
 
 /// This computer's mDNS name ("host.local"), announced by avahi.
@@ -75,6 +76,9 @@ impl SettingsApp {
             saved,
             message: None,
             lan_ip: lan_ip(),
+            fingerprint: crate::secure::Identity::load_or_create(&crate::config::identity_path(&crate::config::db_path()))
+                .map(|identity| identity.fingerprint())
+                .map_err(|e| format!("{e:#}")),
             networks_now: crate::power::active_networks(),
             announced: crate::mdns::announced(),
             snapshot: std::env::var_os("PINGTRAY_SNAPSHOT").map(|p| (PathBuf::from(p), 0)),
@@ -395,6 +399,11 @@ impl SettingsApp {
                 });
                 ui.end_row();
             });
+            ui.checkbox(&mut loc.plain_http, "Also accept positions that are not encrypted");
+            ui.weak(
+                "pingtray for Android encrypts since version 0.3. OwnTracks, GPSLogger and older versions do not: \
+                 their positions and the token can be read on the network they use.",
+            );
             let port = listen.rsplit(':').next().unwrap_or("18765").to_string();
             let host = self.lan_ip.map_or("<this computer>".to_string(), |ip| ip.to_string());
             let token = loc.token.clone().unwrap_or_default();
@@ -414,9 +423,9 @@ impl SettingsApp {
             );
             if let Some(url) = &by_name {
                 let how = if fixed.is_some() {
-                    "OwnTracks: mode HTTP, this URL, password = token (any network)"
+                    "OwnTracks (not encrypted): mode HTTP, this URL, password = token (any network)"
                 } else {
-                    "OwnTracks: mode HTTP, this URL, password = token (same Wi-Fi)"
+                    "OwnTracks (not encrypted): mode HTTP, this URL, password = token (same Wi-Fi)"
                 };
                 copy_row(ui, how, url);
                 if fixed.is_none()
@@ -438,8 +447,13 @@ impl SettingsApp {
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new("QR code: set up pingtray for Android").show(ui, |ui| {
                     ui.weak("Scan with the phone's camera and open the link with pingtray (Android).");
-                    ui.weak("It contains the token: do not share it.");
-                    qr(ui, &android_config_uri(url, &token));
+                    ui.weak("It contains the token and this computer's certificate fingerprint: do not share it.");
+                    match &self.fingerprint {
+                        Ok(fingerprint) => qr(ui, &android_config_uri(url, &token, fingerprint)),
+                        Err(e) => {
+                            ui.colored_label(egui::Color32::from_rgb(0xff, 0x78, 0x00), e);
+                        }
+                    }
                 });
                 egui::CollapsingHeader::new("QR code: set OwnTracks up by scanning it with the phone").show(ui, |ui| {
                     ui.weak("Scan with the phone's camera, open the link with OwnTracks, then tap Import.");
@@ -600,7 +614,7 @@ fn owntracks_config_uri(url: &str, token: &str) -> String {
 }
 
 /// pingtray for Android's setup link: where to send positions, and the token.
-fn android_config_uri(url: &str, token: &str) -> String {
+fn android_config_uri(url: &str, token: &str, fingerprint: &str) -> String {
     let enc = |v: &str| -> String {
         v.bytes()
             .map(|b| match b {
@@ -609,7 +623,7 @@ fn android_config_uri(url: &str, token: &str) -> String {
             })
             .collect()
     };
-    format!("pingtray://config?url={}&token={}", enc(url), enc(token))
+    format!("pingtray://config?url={}&token={}&cert={}", enc(url), enc(token), enc(fingerprint))
 }
 
 fn base64(data: &[u8]) -> String {
@@ -751,8 +765,8 @@ mod tests {
         assert_eq!(base64(b"abc"), "YWJj");
         assert!(owntracks_config_uri("http://h.local:1/pub", "t").starts_with("owntracks:///config?inline="));
         assert_eq!(
-            android_config_uri("http://h.local:18765/pub", "ab12"),
-            "pingtray://config?url=http%3A%2F%2Fh.local%3A18765%2Fpub&token=ab12"
+            android_config_uri("http://h.local:18765/pub", "ab12", "c0ffee"),
+            "pingtray://config?url=http%3A%2F%2Fh.local%3A18765%2Fpub&token=ab12&cert=c0ffee"
         );
     }
 

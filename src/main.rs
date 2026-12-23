@@ -15,6 +15,7 @@ mod nmea;
 mod notes;
 mod pinger;
 mod power;
+mod secure;
 mod settings;
 mod smoke;
 mod store;

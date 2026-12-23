@@ -202,11 +202,21 @@ radio off its channel for a few seconds, which shows up as lost pings.
 Other ways:
 
 Turn on *Receive positions from my phone* in the settings; the window then
-shows the URL to enter in the phone app:
+shows what the phone app needs:
 
+- **[pingtray for Android](https://github.com/Valuya/pingtray-android)**
+  (0.3 or later): scan its QR code. Positions are encrypted.
 - **OwnTracks** (Android, iOS): mode HTTP, the URL shown, any user name,
   the token as password.
-- **GPSLogger** (Android): *Log to custom URL* with the URL shown.
+  Not encrypted.
+- **GPSLogger** (Android): *Log to custom URL* with the URL shown. Not encrypted.
+
+Encryption needs no domain name and no certificate authority: pingtray makes
+its own certificate (`identity.pem`, next to its database, private to you) and
+the QR code tells the phone its fingerprint. The phone then accepts that
+certificate only. If the file is lost, scan the QR code again. Turn off *Also
+accept positions that are not encrypted* when only pingtray for Android sends
+positions.
 
 The phone has to reach this computer (same Wi-Fi, or the laptop tethered on
 the phone). Otherwise let the app write GPX or CSV files to a folder synced

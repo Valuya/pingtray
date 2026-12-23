@@ -389,7 +389,7 @@ fn start_location_inputs(cfg: &Config) {
         let started = listen
             .parse()
             .map_err(anyhow::Error::from)
-            .and_then(|addr| crate::location::spawn_server(addr, loc.token.clone(), config::db_path()));
+            .and_then(|addr| crate::location::spawn_server(addr, loc.token.clone(), loc.plain_http, config::db_path()));
         if let Err(e) = started {
             tracing::error!("location endpoint: {e}");
         }
