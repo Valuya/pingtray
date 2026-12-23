@@ -132,6 +132,8 @@ enum Msg {
 }
 
 pub struct ViewerApp {
+    /// Phones may send positions: say so even when none came yet.
+    listens: bool,
     interval_secs: f64,
     http_interval_secs: f64,
     config_path: PathBuf,
@@ -272,8 +274,11 @@ impl ViewerApp {
         let prefs = load_prefs();
         let max_gap_ms = cfg.location.max_gap_ms();
         let (req_tx, ans_rx) = spawn_worker(db, max_gap_ms, ctx.clone());
-        let now = now_ms() as f64 / 1000.0;
+        // PINGTRAY_END (unix seconds): show the past, with PINGTRAY_SPAN
+        let end: Option<f64> = std::env::var("PINGTRAY_END").ok().and_then(|v| v.parse().ok());
+        let now = end.unwrap_or(now_ms() as f64 / 1000.0);
         Ok(ViewerApp {
+            listens: cfg.location.listen.is_some(),
             interval_secs: cfg.interval_secs,
             http_interval_secs: cfg.http_interval_secs,
             config_path,
@@ -283,7 +288,7 @@ impl ViewerApp {
             first_sample_s,
             // PINGTRAY_SPAN (seconds): initial range, a debug aid for snapshots
             view: (now - std::env::var("PINGTRAY_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0), now),
-            follow: true,
+            follow: end.is_none(),
             log_y: prefs.log_y,
             split: prefs.split,
             loss_colours: prefs.loss_colours,
@@ -1180,7 +1185,7 @@ impl ViewerApp {
                     fmt_time(self.view.1, 1.0),
                     fmt_duration(bucket)
                 ));
-                if self.map.is_none() {
+                if self.map.is_none() && (self.has_fixes || self.listens) {
                     ui.separator();
                     self.position_source(ui);
                 }
@@ -1193,9 +1198,13 @@ impl ViewerApp {
                 for (label, c) in colors::LOSS_LEGEND {
                     ui.label(RichText::new(format!("■ {label}")).color(rgb(c)));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("wheel: zoom · drag: scroll · double-click: live");
-                });
+                // only when it fits: it would be drawn over the legend
+                let hint = "wheel: zoom · drag: scroll · double-click: live";
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let width = ui.painter().layout_no_wrap(hint.into(), font, Color32::GRAY).size().x;
+                if ui.available_width() > width {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.weak(hint));
+                }
             });
         });
         if self.map.is_some() {

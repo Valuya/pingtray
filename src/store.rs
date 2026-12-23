@@ -441,8 +441,12 @@ impl Store {
         Ok(())
     }
 
-    /// The latest coarse guess, or the latest recorded position if newer.
+    /// Where we probably are, for a map without a track: the last recorded
+    /// position, however old, unless a newer coarse guess shows that we left.
+    /// An IP guess can be tens of kilometres off, so being newer is not
+    /// enough: the last position must lie outside its circle and be hours old.
     pub fn approximate_position(&self) -> Result<Option<Fix>> {
+        const LEFT_MS: i64 = 3 * 3_600_000;
         let row = |r: &rusqlite::Row<'_>| {
             Ok(Fix { ts_ms: r.get(0)?, lat: r.get(1)?, lon: r.get(2)?, acc_m: r.get(3)?, alt_m: None, speed_ms: None })
         };
@@ -451,7 +455,11 @@ impl Store {
             .conn
             .query_row("SELECT ts_ms, lat, lon, acc_m FROM location ORDER BY ts_ms DESC LIMIT 1", [], row)
             .optional()?;
-        Ok([rough, last].into_iter().flatten().max_by_key(|f| f.ts_ms))
+        let (Some(rough), Some(last)) = (rough, last) else { return Ok(rough.or(last)) };
+        let radius_m = rough.acc_m.unwrap_or(crate::geoclue::USELESS_M);
+        let left = rough.ts_ms - last.ts_ms > LEFT_MS
+            && crate::location::distance_m(last.lat, last.lon, rough.lat, rough.lon) > radius_m;
+        Ok(Some(if left { rough } else { last }))
     }
 
     pub fn first_fix_ms(&self) -> Result<Option<i64>> {
@@ -658,6 +666,30 @@ mod tests {
         assert_eq!(store.approximate_position().unwrap(), None);
         store.set_rough_position(&rough).unwrap();
         assert_eq!(store.approximate_position().unwrap(), Some(rough));
+    }
+
+    #[test]
+    fn a_coarse_guess_does_not_replace_a_precise_position() {
+        const HOUR: i64 = 3_600_000;
+        let dir = std::env::temp_dir().join(format!("pingtray-test-approx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let mut store = Store::open(&path).unwrap();
+        let fix = |ts_ms, lat, lon, acc| Fix { ts_ms, lat, lon, acc_m: Some(acc), alt_m: None, speed_ms: None };
+        let phone = fix(10 * HOUR, 50.56, 4.69, 100.0);
+        store.insert_fixes(&[phone], "phone").unwrap();
+        // an hour later, 65 km away: more likely a bad guess than a trip
+        store.set_rough_position(&fix(11 * HOUR, 50.40, 5.61, 25_000.0)).unwrap();
+        assert_eq!(store.approximate_position().unwrap(), Some(phone));
+        // hours later, but the circle holds the last position: nothing new
+        store.set_rough_position(&fix(20 * HOUR, 50.60, 4.80, 25_000.0)).unwrap();
+        assert_eq!(store.approximate_position().unwrap(), Some(phone));
+        // hours later and elsewhere: we left
+        let away = fix(20 * HOUR, 50.40, 5.61, 25_000.0);
+        store.set_rough_position(&away).unwrap();
+        assert_eq!(store.approximate_position().unwrap(), Some(away));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

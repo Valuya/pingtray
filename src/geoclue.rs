@@ -29,6 +29,9 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_secs(12);
 /// A location there sooner than this after starting may be GeoClue's cached
 /// one; a later one comes from the new scan.
 const FRESH_AFTER: Duration = Duration::from_secs(5);
+/// The phone repeats its position every 5 minutes, sometimes later when it
+/// sleeps. Silent for longer than this, and the computer looks for itself.
+const SILENT_MS: i64 = 15 * 60_000;
 const SOURCE: &str = "geoclue";
 /// Coarser than this is an IP-based guess (often tens of km off): useless
 /// for locating bad connectivity, and misleading on a map.
@@ -94,7 +97,7 @@ fn run(db: &std::path::Path, every: Duration) -> Result<()> {
     let mut store = Store::open(db)?;
     loop {
         let elsewhere = store.last_fix_ms_except(SOURCE)?;
-        if elsewhere.is_some_and(|t| now_ms() - t < every.as_millis() as i64) {
+        if elsewhere.is_some_and(|t| now_ms() - t < SILENT_MS.max(every.as_millis() as i64)) {
             tracing::debug!("GeoClue: recent positions from elsewhere, no scan");
         } else if let Some(fix) = sample(&conn)? {
             if fix.acc_m.is_some_and(|a| a > USELESS_M) {
