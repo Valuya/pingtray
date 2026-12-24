@@ -306,6 +306,10 @@ impl MapView {
             self.approximate(ui, why);
             return (None, false);
         }
+        // the track replaces the guess shown until then: frame it
+        if self.approx.take().is_some() {
+            self.need_fit = true;
+        }
         if self.need_fit
             && let Some(b) = bbox_of(shown.iter().map(|f| (f.lat, f.lon)))
         {
@@ -350,7 +354,13 @@ impl MapView {
                         painter.extend(egui::Shape::dotted_line(&[a, b], color_at(mid).gamma_multiply(0.5), 7.0, 1.6));
                     }
                 }
+                // dots far enough apart to leave the colour of the track in sight
+                let mut dotted: Option<Pos2> = None;
                 for f in &shown {
+                    if dotted.is_some_and(|p| p.distance(pos(f)) < 25.0) {
+                        continue;
+                    }
+                    dotted = Some(pos(f));
                     painter.circle_filled(pos(f), 2.5, Color32::from_black_alpha(170));
                     painter.circle_filled(pos(f), 1.6, Color32::WHITE);
                 }
