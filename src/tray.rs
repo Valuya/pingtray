@@ -233,6 +233,12 @@ mod sni {
                 }
                 .into(),
                 StandardItem {
+                    label: "Connect a phone…".into(),
+                    activate: Box::new(|t: &mut Self| open_settings_tab(&t.0.config_path, "phone")),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
                     label: "Settings…".into(),
                     activate: Box::new(|t: &mut Self| open_settings(&t.0.config_path)),
                     ..Default::default()

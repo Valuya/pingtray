@@ -11,8 +11,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::config;
+use crate::phone::{Accepted, Contact, Reason, Refused};
 use crate::secure::{self, Identity};
-use crate::store::Store;
+use crate::store::{LATER, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fix {
@@ -387,6 +388,8 @@ pub fn spawn_server(listen: SocketAddr, token: Option<String>, plain: bool, db: 
     let endpoint = |encrypted: bool| Endpoint {
         token: token.clone(),
         accepts_positions: encrypted || plain,
+        encrypted,
+        db: db.clone(),
     };
     let behind_tls = spawn_endpoint(endpoint(true), db.clone())?;
     let in_the_clear = spawn_endpoint(endpoint(false), db)?;
@@ -399,6 +402,15 @@ pub fn spawn_server(listen: SocketAddr, token: Option<String>, plain: bool, db: 
 struct Endpoint {
     token: Option<String>,
     accepts_positions: bool,
+    encrypted: bool,
+    /// The phone's last contact is noted next to it, see [`Contact`].
+    db: PathBuf,
+}
+
+impl Endpoint {
+    fn refuse(&self, reason: Reason) {
+        Contact::note(&self.db, |c| c.refused = Some(Refused { at_ms: crate::pinger::now_ms(), reason }));
+    }
 }
 
 /// Serves on a loopback port of its own, behind [`secure::spawn_front`].
@@ -431,6 +443,9 @@ fn phone_app(user_agent: &str) -> &'static str {
 
 /// A position source as people know it.
 pub fn source_label(source: &str) -> String {
+    if let Some(app) = source.strip_suffix(LATER) {
+        return format!("{}, sent later", source_label(app));
+    }
     match source {
         "pingtray-android" => "pingtray Android".into(),
         "owntracks" => "OwnTracks (phone)".into(),
@@ -443,9 +458,21 @@ pub fn source_label(source: &str) -> String {
     }
 }
 
+/// Positions that waited in the phone, and those sent as they were measured. A
+/// message is one or the other as a whole, by its oldest position: on the way
+/// home the latest ones are recent too. Only the position of this very moment
+/// shows that the phone is within reach.
+fn split_later(fixes: &[Fix], now_ms: i64) -> (Vec<Fix>, Vec<Fix>) {
+    const WAITED_MS: i64 = 5 * 60_000;
+    const NOW_MS: i64 = 30_000;
+    let waited = fixes.iter().any(|f| now_ms - f.ts_ms > WAITED_MS);
+    fixes.iter().partition(|f| waited && now_ms - f.ts_ms > NOW_MS)
+}
+
 fn handle(req: &mut tiny_http::Request, endpoint: &Endpoint, store: &mut Store) -> (u16, String) {
     let mut params = query_params(req.url());
     if !endpoint.accepts_positions {
+        endpoint.refuse(Reason::NotEncrypted);
         return (403, r#"{"error":"encrypted connections only"}"#.into());
     }
     if let Some(expected) = endpoint.token.as_deref() {
@@ -455,6 +482,10 @@ fn handle(req: &mut tiny_http::Request, endpoint: &Endpoint, store: &mut Store) 
             .find(|h| h.field.equiv("Authorization"))
             .and_then(|h| basic_auth_password(h.value.as_str()));
         if params.get("token").map(String::as_str) != Some(expected) && basic.as_deref() != Some(expected) {
+            // a phone with an old token, not whoever scans the network
+            if basic.is_some() || params.contains_key("token") {
+                endpoint.refuse(Reason::WrongToken);
+            }
             return (401, r#"{"error":"unauthorized"}"#.into());
         }
     }
@@ -478,9 +509,20 @@ fn handle(req: &mut tiny_http::Request, endpoint: &Endpoint, store: &mut Store) 
     if fixes.is_empty() && source == "http" && req.url().trim_start_matches('/').is_empty() {
         return (200, r#"{"pingtray":"location endpoint"}"#.into());
     }
-    match store.insert_fixes(&fixes, source) {
+    let (later, live) = split_later(&fixes, crate::pinger::now_ms());
+    match store.insert_fixes(&live, source).and_then(|n| Ok(n + store.insert_fixes(&later, &format!("{source}{LATER}"))?)) {
         Ok(n) => {
             tracing::debug!("{n} positions via {source}");
+            if !fixes.is_empty() {
+                Contact::note(&endpoint.db, |c| {
+                    c.accepted = Some(Accepted {
+                        at_ms: crate::pinger::now_ms(),
+                        source: source.into(),
+                        positions: fixes.len(),
+                        encrypted: endpoint.encrypted,
+                    })
+                });
+            }
             // OwnTracks expects a JSON array back
             (200, "[]".into())
         }
@@ -543,6 +585,18 @@ pub fn distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_positions_that_waited() {
+        let fix = |s: i64| Fix { ts_ms: s * 1000, lat: 50.0, lon: 4.0, acc_m: None, alt_m: None, speed_ms: None };
+        let seconds = |f: Vec<Fix>| f.iter().map(|f| f.ts_ms / 1000).collect::<Vec<_>>();
+        // a usual round, two minutes long
+        let (later, live) = split_later(&[fix(880), fix(940), fix(999)], 1_000_000);
+        assert_eq!((seconds(later), seconds(live)), (vec![], vec![880, 940, 999]));
+        // back home: the trip, and the position of arrival
+        let (later, live) = split_later(&[fix(100), fix(900), fix(990)], 1_000_000);
+        assert_eq!((seconds(later), seconds(live)), (vec![100, 900], vec![990]));
+    }
 
     #[test]
     fn phone_apps_told_apart() {
@@ -671,6 +725,18 @@ mod endpoint_tests {
         let sent = tls_get(addr, &pem, "/log?token=s3cret&lat=50.57&lon=4.70&time=2026-10-12T08%3A01%3A00Z");
         assert!(sent.starts_with("HTTP/1.1 200"), "{sent}");
         assert_eq!(Store::open(&db).unwrap().fixes(0, i64::MAX).unwrap().len(), 1);
+        let contact = Contact::load(&db);
+        assert_eq!(contact.refused.unwrap().reason, Reason::NotEncrypted);
+        let accepted = contact.accepted.unwrap();
+        assert!(accepted.encrypted);
+        assert_eq!((accepted.source.as_str(), accepted.positions), ("http", 1));
+
+        // an old token is told, a passer-by without any is not
+        std::fs::remove_file(Contact::path(&db)).unwrap();
+        assert!(tls_get(addr, &pem, "/").starts_with("HTTP/1.1 401"));
+        assert_eq!(Contact::load(&db).refused, None);
+        assert!(tls_get(addr, &pem, "/log?token=old").starts_with("HTTP/1.1 401"));
+        assert_eq!(Contact::load(&db).refused.unwrap().reason, Reason::WrongToken);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

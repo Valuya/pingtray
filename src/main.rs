@@ -13,6 +13,7 @@ mod map;
 mod mdns;
 mod nmea;
 mod notes;
+mod phone;
 mod pinger;
 mod power;
 mod secure;

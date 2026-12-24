@@ -43,6 +43,50 @@ pub fn drop_vague(fixes: Vec<Fix>) -> Vec<Fix> {
     fixes.into_iter().zip(keep).filter_map(|(f, k)| k.then_some(f)).collect()
 }
 
+/// Ends the source name of positions that waited in the phone, out of this
+/// computer's reach: the phone may have travelled without the computer.
+pub const LATER: &str = "+later";
+
+/// Drops the positions of trips the phone made alone. One that waited in the
+/// phone (`true`) counts only if the computer moved too, or if it is where
+/// the computer was: the positions measured in its presence (`false`), just
+/// before and just after, tell. `fixes` is sorted by time; `before` and
+/// `after` are the nearest such positions outside it.
+fn drop_trips_alone(fixes: Vec<(Fix, bool)>, before: Option<Fix>, after: Option<Fix>) -> Vec<Fix> {
+    const HERE_M: f64 = 300.0;
+    let near = |a: &Fix, b: &Fix| {
+        let acc = |f: &Fix| f.acc_m.unwrap_or(crate::location::DEFAULT_ACC_M);
+        crate::location::distance_m(a.lat, a.lon, b.lat, b.lon) <= HERE_M + acc(a) + acc(b)
+    };
+    // the nearest position measured with the computer, at or after each one
+    let mut next = after;
+    let mut nexts: Vec<Option<Fix>> = fixes
+        .iter()
+        .rev()
+        .map(|(f, later)| {
+            if !later {
+                next = Some(*f);
+            }
+            next
+        })
+        .collect();
+    nexts.reverse();
+    let mut last = before;
+    let mut out = Vec::with_capacity(fixes.len());
+    for ((fix, later), next) in fixes.into_iter().zip(nexts) {
+        if !later {
+            last = Some(fix);
+        } else if let Some(last) = last {
+            let moved = next.is_some_and(|next| !near(&last, &next));
+            if !moved && !near(&last, &fix) {
+                continue;
+            }
+        }
+        out.push(fix);
+    }
+    out
+}
+
 /// Percentiles kept per bucket, SmokePing style.
 /// Every 5 %, so that the smoke can fade smoothly.
 pub const PCTS: [f64; 21] = [
@@ -320,25 +364,43 @@ impl Store {
         Ok(added)
     }
 
-    /// Positions in `[from_ms, to_ms)`, sorted by time; when several sources
-    /// report the same instant, the most accurate wins.
+    /// Positions of this computer in `[from_ms, to_ms)`, sorted by time; when
+    /// several sources report the same instant, the most accurate wins. Trips
+    /// the phone made alone are left out.
+    ///
+    /// Plan: `SEARCH location USING PRIMARY KEY (ts_ms>? AND ts_ms<?)`, plus
+    /// a temp b-tree for the last term of the order; the neighbours are read
+    /// from the primary key too, one way and the other, up to the first match.
     pub fn fixes(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Fix>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT ts_ms, lat, lon, acc_m, alt_m, speed_ms FROM location
-             WHERE ts_ms >= ?1 AND ts_ms < ?2 ORDER BY ts_ms, COALESCE(acc_m, 1e9)",
-        )?;
-        let rows = stmt.query_map(params![from_ms, to_ms], |r| {
-            Ok(Fix {
+        let read = |r: &rusqlite::Row<'_>| {
+            let fix = Fix {
                 ts_ms: r.get(0)?,
                 lat: r.get(1)?,
                 lon: r.get(2)?,
                 acc_m: r.get(3)?,
                 alt_m: r.get(4)?,
                 speed_ms: r.get(5)?,
-            })
-        })?;
-        let mut out: Vec<Fix> = rows.collect::<Result<_, _>>()?;
-        out.dedup_by_key(|f| f.ts_ms);
+            };
+            Ok((fix, r.get::<_, String>(6)?.ends_with(LATER)))
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ts_ms, lat, lon, acc_m, alt_m, speed_ms, source FROM location
+             WHERE ts_ms >= ?1 AND ts_ms < ?2 ORDER BY ts_ms, COALESCE(acc_m, 1e9)",
+        )?;
+        let mut out: Vec<(Fix, bool)> = stmt.query_map(params![from_ms, to_ms], read)?.collect::<Result<_, _>>()?;
+        out.dedup_by_key(|(f, _)| f.ts_ms);
+        let out = if out.iter().any(|(_, later)| *later) {
+            let neighbour = |side: &str, order: &str, ts_ms: i64| -> Result<Option<Fix>> {
+                let sql = format!(
+                    "SELECT ts_ms, lat, lon, acc_m, alt_m, speed_ms, source FROM location
+                     WHERE ts_ms {side} ?1 AND substr(source, -6) != '{LATER}' ORDER BY ts_ms {order} LIMIT 1"
+                );
+                Ok(self.conn.prepare_cached(&sql)?.query_row([ts_ms], read).optional()?.map(|(f, _)| f))
+            };
+            drop_trips_alone(out, neighbour("<", "DESC", from_ms)?, neighbour(">=", "ASC", to_ms)?)
+        } else {
+            out.into_iter().map(|(f, _)| f).collect()
+        };
         Ok(drop_vague(out))
     }
 
@@ -453,7 +515,7 @@ impl Store {
         let rough = self.conn.query_row("SELECT ts_ms, lat, lon, acc_m FROM rough_position", [], row).optional()?;
         let last = self
             .conn
-            .query_row("SELECT ts_ms, lat, lon, acc_m FROM location ORDER BY ts_ms DESC LIMIT 1", [], row)
+            .query_row("SELECT ts_ms, lat, lon, acc_m FROM location WHERE substr(source, -6) != '+later' ORDER BY ts_ms DESC LIMIT 1", [], row)
             .optional()?;
         let (Some(rough), Some(last)) = (rough, last) else { return Ok(rough.or(last)) };
         let radius_m = rough.acc_m.unwrap_or(crate::geoclue::USELESS_M);
@@ -666,6 +728,34 @@ mod tests {
         assert_eq!(store.approximate_position().unwrap(), None);
         store.set_rough_position(&rough).unwrap();
         assert_eq!(store.approximate_position().unwrap(), Some(rough));
+    }
+
+    #[test]
+    fn leaves_out_trips_of_the_phone_alone() {
+        const MIN: i64 = 60_000;
+        let dir = std::env::temp_dir().join(format!("pingtray-test-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sqlite");
+        let _ = std::fs::remove_file(&path);
+        let mut store = Store::open(&path).unwrap();
+        let fix = |min: i64, lat| Fix { ts_ms: min * MIN, lat, lon: 4.0, acc_m: Some(10.0), alt_m: None, speed_ms: None };
+        let minutes = |fixes: Vec<Fix>| fixes.iter().map(|f| f.ts_ms / MIN).collect::<Vec<_>>();
+        let later = format!("phone{LATER}");
+        // the phone goes out and comes back; it was still here at 15
+        store.insert_fixes(&[fix(10, 50.0)], "phone").unwrap();
+        store.insert_fixes(&[fix(15, 50.001), fix(20, 50.1), fix(30, 50.2), fix(40, 50.1)], &later).unwrap();
+        // nothing says yet that the computer moved
+        assert_eq!(minutes(store.fixes(0, 100 * MIN).unwrap()), [10, 15]);
+        store.insert_fixes(&[fix(50, 50.0)], "phone").unwrap();
+        assert_eq!(minutes(store.fixes(0, 100 * MIN).unwrap()), [10, 15, 50]);
+        // the same, seen through a period that holds neither end
+        assert_eq!(minutes(store.fixes(18 * MIN, 45 * MIN).unwrap()), [0; 0]);
+        // the computer came along, asleep: found again elsewhere
+        store.insert_fixes(&[fix(60, 50.1), fix(70, 50.2)], &later).unwrap();
+        store.insert_fixes(&[fix(80, 50.3)], "phone").unwrap();
+        assert_eq!(minutes(store.fixes(45 * MIN, 100 * MIN).unwrap()), [50, 60, 70, 80]);
+        assert_eq!(minutes(store.fixes(55 * MIN, 75 * MIN).unwrap()), [60, 70]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

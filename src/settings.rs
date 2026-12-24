@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, RichText};
 
 use crate::config::{Config, LocationConfig, Target};
+use crate::phone::{self, Contact};
 
 const DEFAULT_LISTEN: &str = "0.0.0.0:18765";
 
@@ -40,6 +41,8 @@ pub struct SettingsApp {
     pair_code: String,
     hotspot_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     hotspot_message: Option<(bool, String)>,
+    /// Since when the phone's QR code is on screen.
+    qr_shown_ms: Option<i64>,
 }
 
 fn serialize(cfg: &Config) -> String {
@@ -86,6 +89,7 @@ impl SettingsApp {
             pair_code: String::new(),
             hotspot_job: None,
             hotspot_message: None,
+            qr_shown_ms: None,
         }
     }
 
@@ -337,9 +341,68 @@ impl SettingsApp {
         ui.weak(format!("The tray graph covers the last {minutes:.0} minutes."));
     }
 
+    /// Whether the phone's positions arrive, and the QR code that sets it up.
+    fn connect_phone(&mut self, ui: &mut egui::Ui) {
+        // the tray process writes the contact: look again every second
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        let contact = Contact::load(&crate::config::db_path());
+        let now = crate::pinger::now_ms();
+        let state = contact.state(now);
+        let color = match state {
+            phone::State::Connected => egui::Color32::from_rgb(0x2e, 0xc2, 0x7e),
+            phone::State::Silent => egui::Color32::from_rgb(0xff, 0x78, 0x00),
+            phone::State::Refused => egui::Color32::from_rgb(0xe0, 0x1b, 0x24),
+            phone::State::Waiting => ui.visuals().weak_text_color(),
+        };
+        let dot = |ui: &mut egui::Ui, color| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 5.0, color);
+        };
+        ui.label(RichText::new("pingtray for Android").strong());
+        ui.horizontal_wrapped(|ui| {
+            dot(ui, color);
+            ui.colored_label(color, contact.describe(now));
+        });
+        let shown = self.qr_shown_ms.is_some();
+        if ui.button(if shown { "Hide the QR code" } else { "Connect a phone (QR code)" }).clicked() {
+            self.qr_shown_ms = (!shown).then_some(now);
+        }
+        let Some(since) = self.qr_shown_ms else { return };
+        if contact.accepted.as_ref().is_some_and(|a| a.at_ms >= since) && state == phone::State::Connected {
+            ui.label(RichText::new("The phone is connected. You can close this window.").size(18.0).color(color));
+            return;
+        }
+        let saved: LocationConfig = toml::from_str::<Config>(&self.saved).map(|c| c.location).unwrap_or_default();
+        let Some(listen) = saved.listen else {
+            ui.label("First tick \"Receive positions from my phone\" below, then Save.");
+            return;
+        };
+        let port = listen.rsplit(':').next().unwrap_or("18765");
+        // with dynamic DNS, a name that works even on the phone's own hotspot
+        let host = self.cfg.dyndns.active_hostname().map(str::to_string).or_else(local_name);
+        let Some(host) = host else {
+            ui.label("This computer has no name on the network (avahi is not running): the phone cannot find it.");
+            return;
+        };
+        match &self.fingerprint {
+            Ok(fingerprint) => {
+                ui.weak("Scan it with the phone's camera, open the link with pingtray, then tap Send.");
+                ui.weak("It contains a secret token: do not share it.");
+                qr(ui, &android_config_uri(&format!("http://{host}:{port}/pub"), &saved.token.unwrap_or_default(), fingerprint));
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the phone…");
+                });
+            }
+            Err(e) => drop(ui.colored_label(egui::Color32::from_rgb(0xff, 0x78, 0x00), e)),
+        }
+    }
+
     fn positions(&mut self, ui: &mut egui::Ui) {
+        self.connect_phone(ui);
+        ui.add_space(10.0);
         let loc: &mut LocationConfig = &mut self.cfg.location;
-        ui.label(RichText::new("The phone's GPS on the local network (recommended)").strong());
+        ui.label(RichText::new("Another app: the phone's GPS on the local network").strong());
         ui.weak(
             "With gpsdRelay on the phone (Android, F-Droid). Only the local link is used, so positions keep \
              coming without mobile coverage, and nothing has to find anything: the phone broadcasts, or \
@@ -445,16 +508,6 @@ impl SettingsApp {
             ui.weak("OwnTracks queues positions while this computer is out of reach and sends them later.");
             if let Some(url) = &by_name {
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new("QR code: set up pingtray for Android").show(ui, |ui| {
-                    ui.weak("Scan with the phone's camera and open the link with pingtray (Android).");
-                    ui.weak("It contains the token and this computer's certificate fingerprint: do not share it.");
-                    match &self.fingerprint {
-                        Ok(fingerprint) => qr(ui, &android_config_uri(url, &token, fingerprint)),
-                        Err(e) => {
-                            ui.colored_label(egui::Color32::from_rgb(0xff, 0x78, 0x00), e);
-                        }
-                    }
-                });
                 egui::CollapsingHeader::new("QR code: set OwnTracks up by scanning it with the phone").show(ui, |ui| {
                     ui.weak("Scan with the phone's camera, open the link with OwnTracks, then tap Import.");
                     ui.weak("It contains the token: do not share it.");
@@ -731,10 +784,11 @@ impl eframe::App for SettingsApp {
 }
 
 pub fn run(cfg: Config, path: PathBuf, tab: Option<&str>) -> anyhow::Result<()> {
+    let connect = tab == Some("phone");
     let tab = match tab {
         Some("pinging") => Tab::Pinging,
         Some("tray") => Tab::Tray,
-        Some("positions") => Tab::Positions,
+        Some("positions" | "phone") => Tab::Positions,
         Some("power") => Tab::Power,
         Some("system") => Tab::System,
         _ => Tab::Destinations,
@@ -749,6 +803,9 @@ pub fn run(cfg: Config, path: PathBuf, tab: Option<&str>) -> anyhow::Result<()> 
     eframe::run_native("pingtray settings", options, Box::new(move |_| {
         let mut app = SettingsApp::new(cfg, path);
         app.tab = tab;
+        if connect {
+            app.qr_shown_ms = Some(crate::pinger::now_ms());
+        }
         Ok(Box::new(app))
     }))
         .map_err(|e| anyhow::anyhow!("{e}"))
